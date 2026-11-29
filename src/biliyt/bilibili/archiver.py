@@ -26,6 +26,7 @@ from .render import (
     extract_dynamic_image_urls,
     extract_legacy_html_images,
     extract_opus_image_urls,
+    extract_profile_banner_url,
     format_unix_date,
     normalize_url,
     render_article_markdown,
@@ -338,7 +339,7 @@ class BilibiliArchiver:
                 referer=f"https://space.bilibili.com/{uid}/",
             )
             avatar_url = normalize_url(str(user_info.get("face") or ""))
-            banner_url = normalize_url(str(user_info.get("top_photo") or ""))
+            banner_url = extract_profile_banner_url(user_info)
             img_map = localizer.localize(
                 [u for u in (avatar_url, banner_url) if u],
                 profile_dir / "assets",

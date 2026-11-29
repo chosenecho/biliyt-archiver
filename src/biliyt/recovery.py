@@ -27,6 +27,7 @@ from .bilibili.render import (
     extract_dynamic_image_urls,
     extract_legacy_html_images,
     extract_opus_image_urls,
+    extract_profile_banner_url,
     normalize_url,
     render_article_markdown,
     render_comments_markdown,
@@ -215,7 +216,7 @@ def _image_map(
         urls += extract_legacy_html_images(data.get("html_text") or (data.get("view") or {}).get("content") or "")
     elif manifest.kind == "profile":
         user = data.get("user_info") or {}
-        urls = [str(user.get("face") or ""), str(user.get("top_photo") or "")]
+        urls = [str(user.get("face") or ""), extract_profile_banner_url(user)]
     canonical = {public_url(normalize_url(url)): path for url, path in mapping.items()}
     for url in urls:
         key = public_url(normalize_url(url))
@@ -228,7 +229,45 @@ def _profile_assets(data: dict[str, Any], mapping: dict[str, str]) -> tuple[str 
     user = data.get("user_info") or {}
     canonical = {public_url(normalize_url(url)): path for url, path in mapping.items()}
     return (canonical.get(public_url(normalize_url(str(user.get("face") or "")))),
-            canonical.get(public_url(normalize_url(str(user.get("top_photo") or "")))))
+            canonical.get(public_url(extract_profile_banner_url(user))))
+
+
+def _recover_missing_image_source_url(
+    manifest: ArtifactManifest, artifact: Artifact, data: dict[str, Any],
+) -> str:
+    """Recover a normalized public image URL from saved metadata when legacy manifests lacked a scheme."""
+    if not artifact.path:
+        return ""
+    stem = Path(artifact.path).stem
+    candidates: list[str] = []
+    if manifest.kind == "profile":
+        user = data.get("user_info") or {}
+        top_v2 = user.get("top_photo_v2") if isinstance(user.get("top_photo_v2"), dict) else {}
+        candidates = [
+            str(user.get("face") or ""),
+            str(user.get("top_photo") or ""),
+            str(top_v2.get("l_img") or ""),
+        ]
+    elif manifest.kind == "dynamic":
+        candidates = extract_dynamic_image_urls(data)
+    elif manifest.kind == "article":
+        candidates = extract_opus_image_urls(data.get("opus_detail") or {})
+        candidates += extract_legacy_html_images(
+            data.get("html_text") or (data.get("view") or {}).get("content") or ""
+        )
+    for raw in candidates:
+        raw_clean = raw.strip()
+        if not raw_clean:
+            continue
+        norm = normalize_url(raw_clean)
+        resolved = public_url(norm)
+        if not resolved:
+            continue
+        for variant in (raw_clean, norm):
+            digest = hashlib.sha1(variant.encode("utf-8")).hexdigest()[:10]
+            if stem.endswith(f"_{digest}"):
+                return resolved
+    return ""
 
 
 def _collections(store: ArtifactStore, data: dict[str, Any]) -> list[dict[str, Any]]:
@@ -634,18 +673,22 @@ def execute_repair_plan(
                     if not image_dir:
                         raise ValueError("Manifest has no image directory")
                     # Validate rendering coordinates before making any network requests.
-                    _payload(store, manifest)
+                    payload = _payload(store, manifest)
                     _markdown_path(store, manifest)
                     image_errors = []
                     for artifact in manifest.artifacts:
                         if artifact.kind != "image" or artifact.status not in _PENDING:
                             continue
                         try:
-                            if not artifact.source_url:
+                            source_url = public_url(normalize_url(artifact.source_url)) if artifact.source_url else ""
+                            if not source_url:
+                                source_url = _recover_missing_image_source_url(manifest, artifact, payload)
+                            if not source_url:
                                 raise ValueError("Image source URL is missing")
-                            data, content_type = client.download_binary(artifact.source_url, referer=manifest.source_url)
-                            filename = hashlib.sha256(artifact.source_url.encode()).hexdigest()[:20]
-                            destination = store.resolve(str(image_dir)) / (filename + _guess_image_ext(artifact.source_url, content_type))
+                            artifact.source_url = source_url
+                            data, content_type = client.download_binary(source_url, referer=manifest.source_url)
+                            filename = hashlib.sha256(source_url.encode()).hexdigest()[:20]
+                            destination = store.resolve(str(image_dir)) / (filename + _guess_image_ext(source_url, content_type))
                             atomic_write_bytes(destination, data)
                             artifact.path = store.relative(destination)
                             artifact.status, artifact.error = "complete", ""

@@ -272,6 +272,8 @@ class BilibiliWebClient:
         """Download binary asset (avatar/banner/image). Returns `(bytes, content_type)`."""
         if url.startswith("//"):
             url = f"https:{url}"
+        elif url.startswith(("/bfs/", "bfs/")):
+            url = f"https://i0.hdslb.com/{url.lstrip('/')}"
         self._throttle(light=True)
         headers = {
             "User-Agent": DEFAULT_USER_AGENT,

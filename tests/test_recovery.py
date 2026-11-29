@@ -706,3 +706,70 @@ def test_favorite_and_comment_restore_metadata_or_markdown(
             assert calls == ["comments"]
     if not missing_raw:
         assert calls == []
+
+
+def test_profile_repair_recovers_legacy_relative_bfs_banner_with_empty_source_url(
+    archive: tuple[Any, StateStore, ArtifactStore],
+) -> None:
+    import hashlib
+
+    target, state, store = archive
+    raw_banner = "bfs/space/cb1c3ef50e22b6096fde67febe863494caefebad.png"
+    legacy_digest = hashlib.sha1(raw_banner.encode("utf-8")).hexdigest()[:10]
+    payload = {
+        "uid": 946974,
+        "snapshot_id": "snap-bfs",
+        "fetched_at": "2026-11-29T07:00:00+00:00",
+        "user_info": {
+            "name": "Creator",
+            "face": "https://i0.hdslb.com/bfs/face/avatar.jpg",
+            "top_photo": raw_banner,
+            "top_photo_v2": {"l_img": f"https://i2.hdslb.com/{raw_banner}"},
+        },
+        "collections": [],
+        "avatar_relpath": "profile/assets/01_avatar.jpg",
+        "banner_relpath": None,
+    }
+    (store.root / "profile/assets").mkdir(parents=True, exist_ok=True)
+    (store.root / "profile/assets/01_avatar.jpg").write_bytes(b"avatar")
+    write_json(store.root / "profile/snapshots/snap-bfs.json", payload)
+    write_json(store.root / "profile/profile.json", payload)
+    manifest = ArtifactManifest(
+        target.id, "profile", "snap-bfs",
+        source_url="https://space.bilibili.com/946974/",
+        artifacts=[
+            Artifact("metadata", "complete", "profile/snapshots/snap-bfs.json"),
+            Artifact("markdown", "complete", "profile/snapshots/snap-bfs.md"),
+            Artifact("image", "complete", "profile/assets/01_avatar.jpg",
+                     source_url="https://i0.hdslb.com/bfs/face/avatar.jpg"),
+            Artifact("image", "failed", f"profile/assets/02_{legacy_digest}.png",
+                     source_url="", error="Could not resolve host: bfs"),
+        ],
+        context={
+            "metadata_path": "profile/snapshots/snap-bfs.json",
+            "markdown_path": "profile/snapshots/snap-bfs.md",
+            "image_dir": "profile/assets",
+        },
+    )
+    store.save(manifest)
+    downloaded: list[str] = []
+
+    class Client:
+        def __enter__(self) -> Client:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            pass
+
+        def download_binary(self, url: str, *, referer: str | None = None) -> tuple[bytes, str]:
+            downloaded.append(url)
+            return b"banner-bytes", "image/png"
+
+    result = execute_repair_plan(build_repair_plan(target, state), target, state,
+                                 client_factory=lambda _: Client())
+    assert result.failed == 0, result.errors
+    assert downloaded == [f"https://i0.hdslb.com/{raw_banner}"]
+    repaired_manifest = store.load("profile", "snap-bfs")
+    assert repaired_manifest is not None and not repaired_manifest.needs_repair
+    repaired_profile = json.loads((store.root / "profile/profile.json").read_text(encoding="utf-8"))
+    assert repaired_profile["banner_relpath"] and (store.root / repaired_profile["banner_relpath"]).is_file()

@@ -212,3 +212,19 @@ def test_image_localizer_records_each_result_and_propagates_circuit_breaker(tmp_
     assert all(a.status == "disabled" for a in disabled.last_artifacts)
     with pytest.raises(BilibiliRiskControlError):
         localizer.localize(["https://example.com/risk.jpg"], tmp_path / "risk")
+
+
+def test_normalize_url_and_profile_banner_resolve_bfs_relative_paths() -> None:
+    from biliyt.bilibili.render import extract_profile_banner_url, normalize_url
+
+    assert normalize_url("bfs/space/cb1c3ef50e22.png") == "https://i0.hdslb.com/bfs/space/cb1c3ef50e22.png"
+    assert normalize_url("/bfs/space/cb1c3ef50e22.png") == "https://i0.hdslb.com/bfs/space/cb1c3ef50e22.png"
+    assert normalize_url("//i1.hdslb.com/bfs/face/a.jpg") == "https://i1.hdslb.com/bfs/face/a.jpg"
+    assert extract_profile_banner_url({
+        "top_photo": "bfs/space/cb1c3ef50e22.png",
+        "top_photo_v2": {"l_img": "https://i2.hdslb.com/bfs/space/cb1c3ef50e22.png"},
+    }) == "https://i0.hdslb.com/bfs/space/cb1c3ef50e22.png"
+    assert extract_profile_banner_url({
+        "top_photo": "",
+        "top_photo_v2": {"l_img": "//i2.hdslb.com/bfs/space/v2.png"},
+    }) == "https://i2.hdslb.com/bfs/space/v2.png"

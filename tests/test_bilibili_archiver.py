@@ -633,3 +633,31 @@ def test_comment_failure_paths_are_relative_and_old_external_paths_rejected(tmp_
     outcome, detail = archiver.retry_failed_item(target, record)
     assert outcome == "failed" and "outside" in detail
     assert not (tmp_path / "outside.json").exists()
+
+
+def test_profile_sync_normalizes_relative_bfs_top_photo(tmp_path: Path) -> None:
+    from biliyt.artifacts import ArtifactStore
+
+    downloaded: list[str] = []
+
+    class RelativeBannerClient(_FakeBilibiliClient):
+        def get_user_info(self, uid: int) -> dict[str, Any]:
+            info = super().get_user_info(uid)
+            info["top_photo"] = "bfs/space/cb1c3ef50e22.png"
+            info["top_photo_v2"] = {"l_img": "https://i2.hdslb.com/bfs/space/cb1c3ef50e22.png"}
+            return info
+
+        def download_binary(self, url: str, *, referer: str | None = None) -> tuple[bytes, str]:
+            downloaded.append(url)
+            return b"img", "image/png"
+
+    target = _make_target(tmp_path)
+    archiver = BilibiliArchiver(StateStore(target.state_dir))
+    assert archiver.sync_profile(target, RelativeBannerClient(), 23191782).saved == 1
+    assert "https://i0.hdslb.com/bfs/space/cb1c3ef50e22.png" in downloaded
+    profile = json.loads((target.download_dir / "profile/profile.json").read_text(encoding="utf-8"))
+    assert profile["banner_relpath"] and (target.download_dir / profile["banner_relpath"]).is_file()
+    manifest = ArtifactStore(target.download_dir, target.id).manifests()[0]
+    assert not manifest.needs_repair
+    banner_art = next(a for a in manifest.artifacts if a.source_url.endswith("/bfs/space/cb1c3ef50e22.png"))
+    assert banner_art.status == "complete"

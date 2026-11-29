@@ -45,7 +45,17 @@ def normalize_url(url: str) -> str:
         return ""
     if raw.startswith("//"):
         return f"https:{raw}"
+    if raw.startswith(("/bfs/", "bfs/")):
+        return f"https://i0.hdslb.com/{raw.lstrip('/')}"
     return raw
+
+
+def extract_profile_banner_url(user_info: dict[str, Any]) -> str:
+    """Resolve Bilibili space banner URL from `top_photo` (or `top_photo_v2.l_img`)."""
+    raw = str(user_info.get("top_photo") or "").strip()
+    if not raw and isinstance(user_info.get("top_photo_v2"), dict):
+        raw = str(user_info["top_photo_v2"].get("l_img") or "").strip()
+    return normalize_url(raw)
 
 
 def format_unix_ts(ts: int | float | str | None) -> str:
