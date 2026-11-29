@@ -424,6 +424,7 @@ def test_final_paths_index_custom_template_and_multipart(tmp_path: Path) -> None
                 sub.write_text("1\n00:00:01,000 --> 00:00:02,000\n测试字幕\n", encoding="utf-8")
                 self.collector.run({
                     "id": item_id, "filepath": str(media),
+                    "webpage_url": f"https://www.bilibili.com/video/BVdemo?p={part}&token=temporary",
                     "infojson_filename": str(tmp_path / "old" / metadata.name),
                     "requested_subtitles": {"zh-Hans": {"filepath": str(tmp_path / "old" / sub.name)}},
                 })
@@ -436,6 +437,9 @@ def test_final_paths_index_custom_template_and_multipart(tmp_path: Path) -> None
     store = ArtifactStore(target.download_dir, target.id)
     assert {m.item_id for m in store.manifests()} == {"BVdemo_p1", "BVdemo_p2"}
     assert all(m.index_status == "complete" for m in store.manifests())
+    assert {m.item_id: m.source_url for m in store.manifests()} == {
+        f"BVdemo_p{part}": f"https://www.bilibili.com/video/BVdemo?p={part}" for part in (1, 2)
+    }
     with ArchiveDB(target.state_dir / "biliyt.db") as db:
         assert db.stats()["counts"]["videos"] == 2
         assert db.search("测试字幕")

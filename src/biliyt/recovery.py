@@ -18,7 +18,7 @@ from typing import Any, Callable
 import yt_dlp
 from yt_dlp.postprocessor.common import PostProcessor
 
-from .artifacts import Artifact, ArtifactManifest, ArtifactStore, clean_error, public_url
+from .artifacts import Artifact, ArtifactManifest, ArtifactStore, clean_error, public_url, video_source_url
 from .atomic_io import atomic_write_bytes, atomic_write_json, atomic_write_text
 from .bilibili.archiver import BilibiliArchiver
 from .bilibili.client import BilibiliAuthError, BilibiliRiskControlError
@@ -368,15 +368,26 @@ def _video_attachment(
     target: ResolvedTarget, store: ArtifactStore, manifest: ArtifactManifest,
     action: str, factory: Callable[[dict[str, Any]], Any],
 ) -> None:
-    if not manifest.source_url:
+    source_url = video_source_url(manifest.item_id, manifest.source_url)
+    if not source_url:
         raise ValueError("Video source URL is missing")
+
+    def validate_identity(info: dict[str, Any], *, incomplete: bool = False) -> None:
+        # yt-dlp calls the filter during discovery too; require identity once fully resolved.
+        if incomplete:
+            return
+        if str(info.get("id") or "") != manifest.item_id:
+            raise ValueError(f"Video identity mismatch: expected {manifest.item_id}, got {info.get('id')!r}")
+
     opts = build_download_opts(target, archive_path=None)
     # Restrict this path to standalone attachments; never run media mutation postprocessors.
     opts.update(skip_download=True, writeinfojson=False, writethumbnail=False,
                 writesubtitles=action == "subtitles", writeautomaticsub=action == "subtitles",
                 noplaylist=True)
-    for key in ("download_archive", "match_filter", "daterange"):
+    for key in ("download_archive", "daterange"):
         opts.pop(key, None)
+    # process_info invokes this before writing any subtitle or metadata files.
+    opts["match_filter"] = validate_identity
     # skip_download bypasses post_process; convert after subtitle writes and before MoveFiles.
     opts["postprocessors"] = [{**p, "when": "before_dl"} for p in opts.get("postprocessors", [])
                               if action == "subtitles" and p.get("key") == "FFmpegSubtitlesConvertor"]
@@ -397,9 +408,11 @@ def _video_attachment(
     with factory(opts) as ydl:
         if hasattr(ydl, "add_post_processor"):
             ydl.add_post_processor(collector, when="after_move")
-        info = ydl.extract_info(manifest.source_url, download=True)
+        info = ydl.extract_info(source_url, download=True)
         if not isinstance(info, dict):
             raise RuntimeError("No video metadata returned")
+        validate_identity(info)
+        manifest.source_url = source_url
         collector.observe(info)
         if action == "metadata":
             data = ydl.sanitize_info(info) if hasattr(ydl, "sanitize_info") else info

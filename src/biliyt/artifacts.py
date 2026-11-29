@@ -58,6 +58,19 @@ def public_url(value: str) -> str:
         return ""
 
 
+def video_source_url(item_id: str, source_url: str) -> str:
+    """Preserve public per-video URLs and recover Bilibili part selectors from old IDs."""
+    source = public_url(source_url)
+    parts = urlsplit(source)
+    multipart = re.fullmatch(r"(BV[0-9A-Za-z]+|av[0-9]+)_p([1-9][0-9]*)", item_id)
+    if (multipart and parts.hostname in {"www.bilibili.com", "bilibili.com", "m.bilibili.com"}
+            and parts.path.rstrip("/") == f"/video/{multipart[1]}"):
+        query = [(key, value) for key, value in parse_qsl(parts.query) if key != "p"]
+        query.append(("p", multipart[2]))
+        return urlunsplit(parts._replace(query=urlencode(query)))
+    return source
+
+
 def clean_error(error: object) -> str:
     text = str(error)
     text = re.sub(r"https?://[^\s<>\"']+", "[URL]", text)
@@ -116,6 +129,7 @@ class DownloadResult:
     subtitle_paths: dict[str, Path] = field(default_factory=dict)
     thumbnail_path: Path | None = None
     requested_languages: list[str] = field(default_factory=list)
+    source_url: str = ""
 
 
 class ArtifactStore:

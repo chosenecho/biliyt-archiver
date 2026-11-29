@@ -228,6 +228,138 @@ def test_real_ytdlp_skip_download_lifecycle_converts_subtitles_before_move(
         assert db.search("Lifecycle subtitle conversion")[0].kind == "subtitle"
 
 
+@pytest.mark.parametrize("part", [2, 3])
+@pytest.mark.parametrize("action", ["metadata", "subtitles"])
+@pytest.mark.parametrize("legacy_url", [True, False])
+def test_multipart_repair_selects_the_archived_part(
+    archive: tuple[Any, StateStore, ArtifactStore], part: int, action: str, legacy_url: bool,
+) -> None:
+    from urllib.parse import parse_qs, urlsplit
+
+    target, state, store = archive
+    manifest = video(store, f"BVsample_p{part}", subtitle="failed" if action == "subtitles" else None)
+    manifest.source_url = "https://www.bilibili.com/video/BVsample" + ("" if legacy_url else f"?p={part}")
+    metadata = store.resolve(manifest.context["metadata_path"])
+    if action == "metadata":
+        metadata.unlink()
+    store.save(manifest)
+    media = store.resolve(manifest.artifacts[1].path)
+    calls = []
+
+    class YDL:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            self.opts = opts
+            self.collector = None
+
+        def __enter__(self) -> YDL:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            pass
+
+        def add_post_processor(self, pp: Any, when: str) -> None:
+            self.collector = pp
+
+        def extract_info(self, url: str, download: bool) -> dict[str, Any]:
+            calls.append(url)
+            selected = int(parse_qs(urlsplit(url).query).get("p", ["1"])[0])
+            info = {"id": f"BVsample_p{selected}", "title": f"Part {selected}"}
+            if guard := self.opts.get("match_filter"):
+                guard(info)
+            if action == "subtitles":
+                subtitle = media.with_suffix(".zh-Hans.srt")
+                subtitle.write_text(f"1\n00:00:00,000 --> 00:00:01,000\nPart {selected} captions\n", encoding="utf-8")
+                info["requested_subtitles"] = {"zh-Hans": {"filepath": str(subtitle)}}
+                self.collector.run(info)
+            return info
+
+    result = execute_repair_plan(build_repair_plan(target, state, only=action), target, state,
+                                 ydl_factory=YDL, client_factory=no_network)
+    assert result.failed == 0, result.errors
+    assert calls == [f"https://www.bilibili.com/video/BVsample?p={part}"]
+    assert media.read_bytes() == b"original-media"
+    repaired = store.load("video", manifest.item_id)
+    assert repaired.source_url == calls[0]
+    if action == "metadata":
+        assert json.loads(metadata.read_text(encoding="utf-8"))["id"] == manifest.item_id
+    else:
+        subtitle = next(a for a in repaired.artifacts if a.kind == "subtitle")
+        assert subtitle.status == "complete"
+        assert f"Part {part} captions" in store.resolve(subtitle.path).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("returned_id", ["BVsample_p1", None])
+def test_mismatched_part_is_rejected_before_ytdlp_writes_subtitles(
+    archive: tuple[Any, StateStore, ArtifactStore], returned_id: str | None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target, state, store = archive
+    manifest = video(store, "BVsample_p2", subtitle="failed")
+    manifest.source_url = "https://www.bilibili.com/video/BVsample?p=2"
+    store.save(manifest)
+    metadata = store.resolve(manifest.context["metadata_path"])
+    original_metadata = metadata.read_bytes()
+    media = store.resolve(manifest.artifacts[1].path)
+    subtitle = media.with_suffix(".zh-Hans.srt")
+    subtitle.write_text("existing P2 captions", encoding="utf-8")
+
+    def write_wrong_subtitles(self: Any, info: dict[str, Any], filename: str) -> list[Any]:
+        subtitle.write_text("wrong part captions", encoding="utf-8")
+        return []
+
+    monkeypatch.setattr(yt_dlp.YoutubeDL, "_write_subtitles", write_wrong_subtitles)
+
+    class WrongPartYDL(yt_dlp.YoutubeDL):
+        def extract_info(self, url: str, download: bool = True, **kwargs: Any) -> dict[str, Any]:
+            info = {"id": returned_id, "title": "Wrong part", "ext": "mp4", "format": "mp4",
+                    "url": "https://example.invalid/media", "webpage_url": url,
+                    "extractor": "bilibili", "extractor_key": "BiliBili"}
+            self.process_info(info)
+            return info
+
+    result = execute_repair_plan(build_repair_plan(target, state, only="subtitles"), target, state,
+                                 ydl_factory=WrongPartYDL, client_factory=no_network)
+    assert result.failed >= 1
+    assert any("identity mismatch" in error for error in result.errors)
+    assert subtitle.read_text(encoding="utf-8") == "existing P2 captions"
+    assert metadata.read_bytes() == original_metadata
+    assert media.read_bytes() == b"original-media"
+    repaired = store.load("video", manifest.item_id)
+    assert next(a for a in repaired.artifacts if a.kind == "subtitle").status == "failed"
+
+
+def test_metadata_repair_rejects_wrong_part_from_custom_adapter(
+    archive: tuple[Any, StateStore, ArtifactStore],
+) -> None:
+    target, state, store = archive
+    manifest = video(store, "BVsample_p2")
+    manifest.source_url = "https://www.bilibili.com/video/BVsample?p=2"
+    store.save(manifest)
+    metadata = store.resolve(manifest.context["metadata_path"])
+    metadata.unlink()
+
+    class WrongPartYDL:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            pass
+
+        def __enter__(self) -> WrongPartYDL:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            pass
+
+        def extract_info(self, url: str, download: bool) -> dict[str, Any]:
+            # Even adapters that ignore match_filter must not commit another part's JSON.
+            return {"id": "BVsample_p1", "title": "Wrong part"}
+
+    result = execute_repair_plan(build_repair_plan(target, state, only="metadata"), target, state,
+                                 ydl_factory=WrongPartYDL, client_factory=no_network)
+    assert result.failed >= 1
+    assert any("identity mismatch" in error for error in result.errors)
+    assert not metadata.exists()
+    repaired = store.load("video", manifest.item_id)
+    assert next(a for a in repaired.artifacts if a.kind == "metadata").status == "failed"
+
+
 def test_images_preserve_complete_mapping_and_rerender_markdown(archive: tuple[Any, StateStore, ArtifactStore]) -> None:
     target, state, store = archive
     manifest = dynamic(store, "123")

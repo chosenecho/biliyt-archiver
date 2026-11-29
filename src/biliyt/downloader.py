@@ -16,7 +16,7 @@ from typing import Any, Callable
 import yt_dlp
 from yt_dlp.postprocessor.common import PostProcessor
 
-from .artifacts import Artifact, ArtifactManifest, ArtifactStore, DownloadResult, clean_error
+from .artifacts import Artifact, ArtifactManifest, ArtifactStore, DownloadResult, clean_error, video_source_url
 from .bilibili.archiver import BilibiliArchiver, ExtendedProbeSummary
 from .config import ResolvedTarget
 from .options import build_daterange, build_download_opts, build_probe_opts, evaluate_video_filters
@@ -178,6 +178,7 @@ class _CollectArtifactsPP(PostProcessor):
                 if (path := final_path(sub.get("filepath"))) is not None
             },
             requested_languages=list(subtitles),
+            source_url=video_source_url(str(info.get("id") or ""), info.get("webpage_url") or ""),
         )
         for thumbnail in reversed(info.get("thumbnails") or []):
             if path := final_path(thumbnail.get("filepath")):
@@ -500,7 +501,9 @@ class SyncEngine:
                 except (OSError, ValueError, AttributeError):
                     continue
                 if video_id and (item_id == video_id or item_id.startswith(f"{video_id}_p")):
-                    collected[item_id] = DownloadResult(item_id, info_path=path)
+                    collected[item_id] = DownloadResult(
+                        item_id, info_path=path, source_url=video_source_url(item_id, data.get("webpage_url") or source_url),
+                    )
         if not collected and video_id:
             collected[video_id] = DownloadResult(video_id)
         for result in collected.values():
@@ -531,7 +534,8 @@ class SyncEngine:
                     error="独立字幕补齐后仍需重封装；当前 repair 不修改已保存视频" if subtitle_error else "",
                 ))
             manifest = ArtifactManifest(
-                target.id, "video", result.item_id, source_url, artifacts,
+                target.id, "video", result.item_id,
+                video_source_url(result.item_id, result.source_url or source_url), artifacts,
                 index_status="pending" if target.media.write_info_json else "disabled",
                 context={"metadata_path": store.relative(result.info_path)} if result.info_path else {},
             )
