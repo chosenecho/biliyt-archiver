@@ -346,8 +346,9 @@ class StateStore:
     def save_report(self, report: RunReport) -> Path:
         with self._lock:
             self.ensure_dirs()
-            ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            report_path = self.reports_dir / f"run_{ts}_{report.run_id}.json"
+            # A report may be saved again after indexing adds warnings. Its path
+            # must remain stable even when the second write crosses a clock second.
+            report_path = self.reports_dir / f"run_{report.run_id}.json"
             payload = asdict(report)
             payload["warnings"] = [clean_error(message) for message in report.warnings]
             for target in payload["targets"]:

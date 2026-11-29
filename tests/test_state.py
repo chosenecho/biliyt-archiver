@@ -1,7 +1,9 @@
 """Tests for archive reading, failure queue persistence, and run reports."""
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
@@ -83,6 +85,23 @@ def test_reports_from_same_second_keep_distinct_history(tmp_path: Path) -> None:
     assert first_path != second_path
     assert len(list(store.reports_dir.glob("*.json"))) == 2
     assert store.load_last_report()["warnings"] == ["index retry pending"]
+
+
+def test_report_rewrite_across_seconds_updates_same_history_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = StateStore(tmp_path)
+    report = RunReport("start", "finish", "sync")
+    clock = Mock()
+    clock.now.side_effect = [datetime(2026, 1, 1, 0, 0, second, tzinfo=timezone.utc) for second in (0, 1)]
+    monkeypatch.setattr("biliyt.state.datetime", clock)
+    original = store.save_report(report)
+    report.warnings.append("index retry pending")
+    updated = store.save_report(report)
+    assert updated == original
+    assert list(store.reports_dir.glob("*.json")) == [original]
+    assert json.loads(original.read_text(encoding="utf-8"))["warnings"] == report.warnings
+    assert store.load_last_report()["warnings"] == report.warnings
 
 
 @pytest.mark.parametrize("operation", ["failure", "namespace", "report", "last_run"])
