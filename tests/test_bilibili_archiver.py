@@ -5,6 +5,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from biliyt.bilibili.archiver import BilibiliArchiver
 from biliyt.bilibili.client import BilibiliRiskControlError
 from biliyt.config import (
@@ -909,7 +911,8 @@ def test_real_archive_outputs_are_equivalent_after_repair_and_rebuild(tmp_path):
         assert business_snapshot(empty) == baseline
 
 
-def test_profile_sync_normalizes_relative_bfs_top_photo(tmp_path: Path) -> None:
+@pytest.mark.parametrize("banner_source", ["relative", "v2", "protocol_relative"])
+def test_profile_sync_normalizes_relative_bfs_top_photo(tmp_path: Path, banner_source: str) -> None:
     from biliyt.artifacts import ArtifactStore
 
     downloaded: list[str] = []
@@ -917,8 +920,13 @@ def test_profile_sync_normalizes_relative_bfs_top_photo(tmp_path: Path) -> None:
     class RelativeBannerClient(_FakeBilibiliClient):
         def get_user_info(self, uid: int) -> dict[str, Any]:
             info = super().get_user_info(uid)
-            info["top_photo"] = "bfs/space/cb1c3ef50e22.png"
-            info["top_photo_v2"] = {"l_img": "https://i2.hdslb.com/bfs/space/cb1c3ef50e22.png"}
+            info["face"] = "//i0.hdslb.com/bfs/face/avatar.jpg"
+            info["top_photo"] = {
+                "relative": "bfs/space/cb1c3ef50e22.png",
+                "v2": "",
+                "protocol_relative": "//i0.hdslb.com/bfs/space/cb1c3ef50e22.png",
+            }[banner_source]
+            info["top_photo_v2"] = {"l_img": "https://i0.hdslb.com/bfs/space/cb1c3ef50e22.png"}
             return info
 
         def download_binary(self, url: str, *, referer: str | None = None) -> tuple[bytes, str]:
@@ -935,3 +943,22 @@ def test_profile_sync_normalizes_relative_bfs_top_photo(tmp_path: Path) -> None:
     assert not manifest.needs_repair
     banner_art = next(a for a in manifest.artifacts if a.source_url.endswith("/bfs/space/cb1c3ef50e22.png"))
     assert banner_art.status == "complete"
+    database = target.state_dir / "biliyt.db"
+    expected = (profile["avatar_relpath"], profile["banner_relpath"])
+
+    def indexed_assets() -> tuple[str, str]:
+        with ArchiveDB(database) as db:
+            return tuple(db._conn.execute("SELECT avatar_relpath, banner_relpath FROM profiles").fetchone())
+
+    assert indexed_assets() == expected
+    from biliyt.db import rebuild_database
+    from biliyt.recovery import build_repair_plan, execute_repair_plan
+
+    manifest.index_status = "pending"
+    ArtifactStore(target.download_dir, target.id).save(manifest)
+    state = StateStore(target.state_dir)
+    assert execute_repair_plan(build_repair_plan(target, state, only="index"), target, state).exit_code == 0
+    assert indexed_assets() == expected
+    for reset in (False, True, True):
+        rebuild_database(database, [target], reset=reset)
+        assert indexed_assets() == expected

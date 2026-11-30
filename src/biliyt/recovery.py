@@ -14,6 +14,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Literal
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 
 import yt_dlp
 from yt_dlp.postprocessor.common import PostProcessor
@@ -145,6 +146,58 @@ def _selection(only: str | set[str] | list[str] | None) -> set[str]:
     return values
 
 
+def _failure_identity(record: FailedRecord) -> tuple[str, str]:
+    """Use the same stable keys as the retry writers, rather than queue display IDs."""
+    extra = record.extra or {}
+    item_id = record.video_id
+    if record.item_type == "article":
+        meta = extra.get("meta")
+        cv_id = (meta.get("id") if isinstance(meta, dict) else extra.get("cv_id"))
+        if cv_id:
+            item_id = f"cv{str(cv_id).removeprefix('cv')}"
+    elif record.item_type == "dynamic":
+        item_id = extra.get("dynamic_id") or item_id
+    elif record.item_type == "comment":
+        item_id = extra.get("archive_key") or item_id
+        if not item_id and extra.get("oid"):
+            try:
+                rtype = int(extra.get("rtype") or 1)
+            except (TypeError, ValueError):
+                # Preserve the fetch job; the retry reports malformed request data.
+                return record.item_type, public_url(record.url) or "unknown"
+            raw_kind = str(extra.get("carrier_kind") or "")
+            carrier = {"videos": "video", "video": "video", "dynamics": "dynamic", "dynamic": "dynamic",
+                       "articles": "article", "article": "article"}.get(
+                raw_kind, "video" if rtype == 1 else "article" if rtype == 12 else "dynamic")
+            item_id = f"{carrier}:{rtype}:{extra['oid']}"
+    return record.item_type, str(item_id or public_url(record.url) or "unknown")
+
+
+def _retry_manifests(store: ArtifactStore, record: FailedRecord) -> list[ArtifactManifest]:
+    kind, item_id = _failure_identity(record)
+    if kind != "video":
+        manifest = store.load(kind, item_id)
+        return [manifest] if manifest is not None else []
+    # A creator/video URL can yield several part IDs. A part-specific request must
+    # only reconcile that part; an unqualified request reconciles all its parts.
+    source = video_source_url(record.video_id or "", record.url)
+    part_selected = bool(parse_qs(urlsplit(source).query).get("p"))
+    matches = []
+    for manifest in store.manifests():
+        if manifest.kind != kind:
+            continue
+        actual = video_source_url(manifest.item_id, manifest.source_url)
+        # Only Bilibili's part selector may be removed; YouTube's v query is identity.
+        parts = urlsplit(actual)
+        if not part_selected and parts.hostname in {"www.bilibili.com", "bilibili.com", "m.bilibili.com"}:
+            actual = urlunsplit(parts._replace(query=urlencode([
+                (key, value) for key, value in parse_qsl(parts.query) if key != "p"
+            ])))
+        if (source and actual == source) or (manifest.item_id == item_id and not part_selected):
+            matches.append(manifest)
+    return matches
+
+
 def build_repair_plan(
     target: ResolvedTarget,
     state: StateStore,
@@ -180,7 +233,7 @@ def build_repair_plan(
     plan.manifests.sort(key=lambda m: (m.kind, m.item_id))
     seen_items: set[tuple[str, str]] = set()
     known = {(m.kind, m.item_id) for m in plan.manifests}
-    known_urls = {m.source_url for m in plan.manifests if m.source_url}
+    known_urls = {(m.kind, m.source_url) for m in plan.manifests if m.source_url}
 
     def add_jobs(jobs: list[RepairJob], issues: list[RepairIssue] | None = None) -> None:
         issues = issues or []
@@ -224,12 +277,12 @@ def build_repair_plan(
     seen_urls: set[tuple[str, str]] = set()
     if "metadata" in selected:
         for record in state.load_failed(target.id):
-            item_id = str(record.video_id or record.extra.get("dynamic_id")
-                          or record.extra.get("cv_id") or public_url(record.url) or "unknown")
-            identity = (record.item_type, item_id)
+            identity = _failure_identity(record)
+            _, item_id = identity
             url_key = (record.item_type, public_url(record.url))
-            if (identity in known or public_url(record.url) in known_urls
-                    or identity in seen_failures or url_key in seen_urls):
+            url_identity = item_id == public_url(record.url)
+            if (identity in known or (url_identity and url_key in known_urls)
+                    or identity in seen_failures or (url_identity and url_key in seen_urls)):
                 continue
             seen_failures.add(identity)
             seen_urls.add(url_key)
@@ -643,6 +696,7 @@ def execute_repair_plan(
     def guarded_client(resolved: ResolvedTarget) -> _CircuitClient:
         return _CircuitClient(make_client(resolved), result)
 
+    retry_identities: set[tuple[str, str]] = set()
     with ExitStack() as stack:
         client = None
         opened_db = db
@@ -735,6 +789,10 @@ def execute_repair_plan(
                         outcome, detail = retry_engine.bili_archiver.retry_failed_item(target, record)
                     if outcome not in {"downloaded", "archived", "filtered"}:
                         raise RuntimeError(detail or "Fetch retry failed")
+                    saved = _retry_manifests(store, record)
+                    if outcome == "downloaded" and not saved:
+                        raise RuntimeError("Fetch retry reported downloaded without a saved manifest")
+                    retry_identities.update((m.kind, m.item_id) for m in saved)
                     state.remove_failure(target.id, record.url, item_type=record.item_type)
                 else:
                     raise ValueError(f"Unknown repair action: {job.action}")
@@ -766,13 +824,13 @@ def execute_repair_plan(
                         result.errors.append(f"Manifest save: {clean_error(save_exc)}")
     # Reload selected manifests through the same disk reconciliation used by planning.
     # Persist newly observed missing files once; unchanged pending facts do not requeue indexing.
-    identities = plan.selected_items or {(j.kind, j.item_id) for j in plan.jobs}
+    identities = (plan.selected_items or {(j.kind, j.item_id) for j in plan.jobs}) | retry_identities
     for kind, item_id in identities:
         try:
             manifest = store.load(kind, item_id)
             if manifest is not None:
                 store.save(manifest)
-                effective = plan.selected | {"index"} if any(
+                effective = plan.selected | {"index"} if (kind, item_id) in retry_identities or any(
                     j.kind == kind and j.item_id == item_id and j.action == "index" for j in plan.jobs
                 ) else plan.selected
                 result.unresolved.extend(_issues(manifest, effective, plan.all_scope))

@@ -197,6 +197,82 @@ def test_archive_root_can_move_before_rebuild(tmp_path: Path) -> None:
                                         "captions/chinese.srt", "images/cover.avif")
 
 
+@pytest.mark.parametrize("prebuilt", [False, True])
+def test_legacy_index_repair_preserves_discovered_attachments(tmp_path: Path, prebuilt: bool) -> None:
+    from biliyt.recovery import build_repair_plan, execute_repair_plan
+    from biliyt.state import StateStore
+
+    target = resolve_target(AppConfig(), TargetConfig(id="demo", source="@demo"), tmp_path)
+    root = target.download_dir
+    root.mkdir(parents=True)
+    (root / "entry.info.json").write_text(json.dumps({"id": "entry", "title": "Legacy"}), encoding="utf-8")
+    (root / "entry.mp4").write_bytes(b"media")
+    (root / "entry.en.srt").write_text(
+        "1\n00:00:00,000 --> 00:00:01,000\nUnique legacy transcript\n", encoding="utf-8",
+    )
+    (root / "entry.jpg").write_bytes(b"cover")
+    state = StateStore(target.state_dir)
+    store = ArtifactStore(root, target.id)
+    db_path = target.state_dir / "biliyt.db"
+    expected = ("entry", "entry.mp4", "entry.info.json", "entry.en.srt", "entry.jpg", "Unique legacy transcript")
+    if prebuilt:
+        rebuild_database(db_path, [target])
+    plan = build_repair_plan(target, state, only="index")
+    assert not store.directory.exists()  # Preview stays read-only.
+    result = execute_repair_plan(plan, target, state)
+    assert result.exit_code == 0
+    with ArchiveDB(db_path) as db:
+        assert video_fields(db) == expected
+        assert len(db.search("Unique legacy transcript")) == 1
+    manifest = store.load("video", "entry")
+    assert manifest is not None
+    assert {a.kind for a in manifest.artifacts if a.status == "complete"} == {
+        "metadata", "media", "subtitle", "thumbnail",
+    }
+    assert not build_repair_plan(target, state, only="index").jobs
+    for reset in (False, True, True):
+        rebuild_database(db_path, [target], reset=reset)
+        with ArchiveDB(db_path) as db:
+            assert video_fields(db) == expected
+            assert len(db.search("Unique legacy transcript")) == 1
+
+
+@pytest.mark.parametrize("status", ["disabled", "unavailable", "failed", "pending", "unknown"])
+def test_markdown_index_respects_manifest_attachment_status(tmp_path: Path, status: str) -> None:
+    from biliyt.recovery import build_repair_plan, execute_repair_plan
+    from biliyt.state import StateStore
+
+    target = resolve_target(AppConfig(), TargetConfig(id="demo", source="23191782"), tmp_path)
+    store = ArtifactStore(target.download_dir, target.id)
+    folder = store.root / "articles" / "item"
+    folder.mkdir(parents=True)
+    (folder / "article.json").write_text(json.dumps({
+        "cv_id": "123", "meta": {"title": "Current title", "summary": "Current summary"},
+    }), encoding="utf-8")
+    (folder / "article.md").write_text("Obsolete manuscript text", encoding="utf-8")
+    manifest = ArtifactManifest(target.id, "article", "cv123", artifacts=[
+        Artifact("metadata", "complete", "articles/item/article.json"),
+        Artifact("markdown", "complete", "articles/item/article.md"),
+    ], context={"metadata_path": "articles/item/article.json", "markdown_path": "articles/item/article.md"})
+    store.save(manifest)
+    db_path = target.state_dir / "biliyt.db"
+    rebuild_database(db_path, [target])
+    with ArchiveDB(db_path) as db:
+        assert len(db.search("Obsolete manuscript")) == 1
+    manifest.artifacts[1].status = status
+    store.save(manifest)
+    state = StateStore(target.state_dir)
+    assert execute_repair_plan(build_repair_plan(target, state, only="index"), target, state).exit_code == 0
+    with ArchiveDB(db_path) as db:
+        assert not db.search("Obsolete manuscript")
+    for reset in (False, True):
+        rebuild_database(db_path, [target], reset=reset)
+        with ArchiveDB(db_path) as db:
+            assert not db.search("Obsolete manuscript")
+            row = db._conn.execute("SELECT markdown_content, text_content FROM articles").fetchone()
+            assert tuple(row) == ("", "Current summary")
+
+
 def test_legacy_favorites_without_manifests_are_preserved(tmp_path: Path) -> None:
     target = resolve_target(AppConfig(), TargetConfig(id="demo", source="23191782"), tmp_path)
     folder = target.download_dir / "favorites" / "fav_77_Legacy.json"

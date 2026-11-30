@@ -15,6 +15,7 @@ from typing import Any
 
 from .artifacts import Artifact, ArtifactManifest, ArtifactStore, public_url
 from .bilibili.identifiers import bv_to_av
+from .bilibili.render import extract_profile_banner_url, normalize_url
 from .config import ResolvedTarget
 from .db import ArchiveDB, _import_profile_payload, extract_srt_plain_text
 from .platform import extract_bilibili_uid
@@ -105,7 +106,7 @@ def index_saved_item(db: ArchiveDB, target: ResolvedTarget, item: SavedItem) -> 
             replace_artifacts=not isinstance(item, _LegacyItem),
         )
         return 1
-    markdown_relative = item.context.get("markdown_path") or path("markdown")
+    markdown_relative = path("markdown")
     markdown_path = store.resolve(str(markdown_relative)) if markdown_relative else None
     markdown = markdown_path.read_text(encoding="utf-8") if markdown_path and markdown_path.is_file() else ""
     images = [a.path for a in _existing(store, item, "image")]
@@ -129,10 +130,15 @@ def index_saved_item(db: ArchiveDB, target: ResolvedTarget, item: SavedItem) -> 
             collections = store.resolve("profile/collections.json")
             data["collections"] = json.loads(collections.read_text(encoding="utf-8")) if collections.is_file() else []
         user = data.get("user_info") or {}
-        mapping = {public_url(a.source_url): a.path for a in _existing(store, item, "image") if a.source_url}
-        for name, field in (("avatar_relpath", "face"), ("banner_relpath", "top_photo")):
+        mapping = {public_url(normalize_url(a.source_url)): a.path
+                   for a in _existing(store, item, "image") if a.source_url}
+        sources = {
+            "avatar_relpath": normalize_url(str(user.get("face") or "")),
+            "banner_relpath": extract_profile_banner_url(user),
+        }
+        for name, source in sources.items():
             if not isinstance(item, _LegacyItem) or mapping:
-                data[name] = mapping.get(public_url(str(user.get(field) or "")))
+                data[name] = mapping.get(public_url(source)) if source else None
         _import_profile_payload(db, data, target.id, target.platform.value, uid, target.download_dir,
                                 replace_artifacts=not isinstance(item, _LegacyItem))
     elif item.kind == "favorite":
@@ -172,16 +178,21 @@ def _legacy_item(store: ArtifactStore, kind: str, identity: str, metadata: Path,
 
 def legacy_video_item(target: ResolvedTarget, info_file: Path,
                       *, paths: dict[str, Path | str | None] | None = None) -> SavedItem:
-    """Normalize old sibling filenames or explicit compatibility overrides."""
+    """Compatibility entry for a target's legacy video metadata."""
+    return discover_legacy_video(ArtifactStore(target.download_dir, target.id), info_file, paths=paths)
+
+
+def discover_legacy_video(store: ArtifactStore, info_file: Path,
+                          *, paths: dict[str, Path | str | None] | None = None) -> SavedItem:
+    """Discover the same existing attachments for legacy repair and rebuild."""
     from .db import _archive_path, _find_best_subtitle, _find_sibling_by_ext
 
-    store = ArtifactStore(target.download_dir, target.id)
     store.relative(info_file)
     data = _read_object(info_file)
     identity = str(data.get("id") or data.get("display_id") or "")
     if not identity:
         raise ValueError("video metadata requires an id")
-    item = _legacy_item(store, "video", identity, info_file, source=str(data.get("webpage_url") or ""))
+    item = _legacy_item(store, "video", identity, info_file, source=public_url(str(data.get("webpage_url") or "")))
     stem = info_file.name.removesuffix(".info.json")
     siblings = {
         "media": _find_sibling_by_ext(info_file.parent, stem, (".mp4", ".mkv", ".webm")),
@@ -197,7 +208,7 @@ def legacy_video_item(target: ResolvedTarget, info_file: Path,
         chosen = fallback
         for key in aliases[kind]:
             if paths is not None and key in paths:
-                chosen = _archive_path(paths[key], target.download_dir)
+                chosen = _archive_path(paths[key], store.root)
                 break
         if chosen and chosen.is_file():
             item.artifacts.append(Artifact(kind, "complete", store.relative(chosen)))

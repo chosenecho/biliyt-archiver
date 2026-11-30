@@ -436,6 +436,76 @@ def test_article_and_profile_rerender_offline_payloads(archive: tuple[Any, State
         assert "Preserved text" in markdown
 
 
+def test_retry_plan_uses_writer_identities_and_preserves_distinct_carriers(
+    archive: tuple[Any, StateStore, ArtifactStore], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target, state, store = archive
+    saved = video(store, "BVsample_p1")
+    records = [
+        FailedRecord(target.id, "bilibili", saved.source_url, "BVsample_p2"),
+        FailedRecord(target.id, "bilibili", saved.source_url, item_type="comment",
+                     extra={"archive_key": "video:1"}),
+        FailedRecord(target.id, "bilibili", saved.source_url, item_type="comment",
+                     extra={"archive_key": "video:2"}),
+        FailedRecord(target.id, "bilibili", "https://t.bilibili.com/123", "display-id", item_type="dynamic",
+                     extra={"dynamic_id": "123"}),
+        FailedRecord(target.id, "bilibili", "https://www.bilibili.com/read/cv123", item_type="article",
+                     extra={"cv_id": "999", "meta": {"id": 123}}),
+    ]
+    monkeypatch.setattr(state, "load_failed", lambda *args: records)
+    plan = build_repair_plan(target, state, only="metadata")
+    assert [(j.kind, j.item_id) for j in plan.jobs] == [
+        ("video", "BVsample_p2"), ("comment", "video:1"), ("comment", "video:2"),
+        ("dynamic", "123"), ("article", "cv123"),
+    ]
+
+
+@pytest.mark.parametrize("only", [None, "metadata"])
+@pytest.mark.parametrize("failure", [None, "index", "image"])
+def test_real_article_retry_reconciles_saved_manifest(
+    archive: tuple[Any, StateStore, ArtifactStore], monkeypatch: pytest.MonkeyPatch,
+    only: str | None, failure: str | None,
+) -> None:
+    target, state, store = archive
+    state.record_failure(target_id=target.id, platform="bilibili",
+                         url="https://www.bilibili.com/read/cv123", item_type="article",
+                         error="Previous fetch failed", extra={"cv_id": "123"})
+
+    class Client:
+        def __enter__(self) -> Client:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            pass
+
+        def get_article_view(self, cv_id: str) -> dict[str, Any]:
+            assert cv_id == "123"
+            return {"content": '<p>Retry article text</p><img src="https://i.example/retry.jpg">'}
+
+        def download_binary(self, *args: Any, **kwargs: Any) -> tuple[bytes, str]:
+            if failure == "image":
+                raise RuntimeError("Image unavailable")
+            return b"image", "image/jpeg"
+
+    if failure == "index":
+        def fail(self: Any, **kwargs: Any) -> None:
+            raise RuntimeError("Retry index disk failure")
+
+        monkeypatch.setattr(ArchiveDB, "upsert_article", fail)
+    result = execute_repair_plan(build_repair_plan(target, state, only=only), target, state,
+                                 client_factory=lambda _: Client(), ydl_factory=no_network)
+    manifest = store.load("article", "cv123")
+    assert manifest is not None
+    expected_issue = failure == "index" or (failure == "image" and only is None)
+    assert result.exit_code == (2 if expected_issue else 0), result.errors
+    assert result.unresolved_count == int(expected_issue)
+    assert result.item_count == 1 and result.completed == 1
+    assert all(issue.item_id == "cv123" for issue in result.unresolved)
+    if failure == "index":
+        assert any(issue.artifact_kind == "index" and issue.in_scope for issue in result.unresolved)
+    assert not state.load_failed(target.id)
+
+
 def test_failure_queue_deduplicates_saved_items_and_retries_selected_records(
     archive: tuple[Any, StateStore, ArtifactStore], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -455,11 +525,121 @@ def test_failure_queue_deduplicates_saved_items_and_retries_selected_records(
             from biliyt.downloader import VideoRetryResult
 
             calls.append(url)
+            video(store, "BVmissing")
             return VideoRetryResult("downloaded", "ok")
 
     monkeypatch.setattr(state, "remove_failure", lambda *args, **kwargs: None)
     result = execute_repair_plan(plan, target, state, engine=Engine(), client_factory=no_network)
     assert result.failed == 0 and calls == ["https://example.com/missing"]
+
+
+@pytest.mark.parametrize("video_id", [None, "BVsample", "BVsample_p2"])
+@pytest.mark.parametrize("query_prefix", ["", "?v=archive&"])
+def test_real_video_retry_reconciles_all_selected_parts(
+    archive: tuple[Any, StateStore, ArtifactStore], monkeypatch: pytest.MonkeyPatch,
+    video_id: str | None, query_prefix: str,
+) -> None:
+    target, state, store = archive
+    url = "https://www.bilibili.com/video/BVsample" + (
+        (query_prefix or "?") + "p=2" if video_id == "BVsample_p2" else query_prefix.removesuffix("&")
+    )
+    if video_id == "BVsample_p2":
+        unrelated = video(store, "BVsample_p1")
+        unrelated.index_status = "failed"
+        unrelated.source_url = "https://www.bilibili.com/video/BVsample" + query_prefix.removesuffix("&")
+        store.save(unrelated)
+    state.record_failure(target_id=target.id, platform="bilibili", url=url,
+                         video_id=video_id, error="Previous failure")
+
+    class YDL:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            self.opts = opts
+
+        def __enter__(self) -> YDL:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            pass
+
+        def add_post_processor(self, pp: Any, when: str) -> None:
+            self.pp = pp
+
+        def download(self, urls: list[str]) -> None:
+            for part in ([2] if video_id == "BVsample_p2" else [1, 2]):
+                item_id = f"BVsample_p{part}"
+                metadata = store.root / f"{item_id}.info.json"
+                write_json(metadata, {"id": item_id, "title": f"Retry part {part}"})
+                media = metadata.with_suffix(".mp4")
+                media.write_bytes(b"media")
+                self.pp.run({"id": item_id, "filepath": str(media), "infojson_filename": str(metadata),
+                             "webpage_url": url})
+                for hook in self.opts["progress_hooks"]:
+                    hook({"status": "finished"})
+
+    def fail(self: Any, **kwargs: Any) -> None:
+        if kwargs["info"]["id"] == "BVsample_p2":
+            raise RuntimeError("Part two index failure")
+
+    monkeypatch.setattr(ArchiveDB, "upsert_video", fail)
+    result = execute_repair_plan(build_repair_plan(target, state, only="metadata"), target, state,
+                                 ydl_factory=YDL, client_factory=no_network)
+    assert result.exit_code == 2
+    assert result.completed == 1 and result.failed == 0, result.errors
+    assert [(i.item_id, i.artifact_kind) for i in result.unresolved] == [("BVsample_p2", "index")]
+
+
+@pytest.mark.parametrize("outcome", ["downloaded", "filtered", "archived"] )
+def test_retry_requires_manifest_only_for_downloaded_outcome(
+    archive: tuple[Any, StateStore, ArtifactStore], outcome: str,
+) -> None:
+    from biliyt.downloader import VideoRetryResult
+
+    target, state, store = archive
+    state.record_failure(target_id=target.id, platform="bilibili", url="https://example.com/video",
+                         video_id="BVmissing", error="Previous failure")
+
+    class Engine:
+        def retry_video(self, *args: Any, **kwargs: Any) -> VideoRetryResult:
+            return VideoRetryResult(outcome, "")
+
+    result = execute_repair_plan(build_repair_plan(target, state), target, state, engine=Engine())
+    assert result.exit_code == (2 if outcome == "downloaded" else 0)
+    assert result.failed == int(outcome == "downloaded")
+    assert bool(state.load_failed(target.id)) is (outcome == "downloaded")
+
+
+@pytest.mark.parametrize("use_archive_key", [False, True])
+def test_real_comment_retry_reconciles_carrier_identity(
+    archive: tuple[Any, StateStore, ArtifactStore], monkeypatch: pytest.MonkeyPatch, use_archive_key: bool,
+) -> None:
+    target, state, store = archive
+    extra = {"carrier_kind": "dynamics", "oid": "987", "rtype": 17,
+             "json_path": "comments/retry.json", "md_path": "comments/retry.md"}
+    if use_archive_key:
+        extra["archive_key"] = "dynamic:987"
+    state.record_failure(target_id=target.id, platform="bilibili", item_type="comment",
+                         url="https://t.bilibili.com/987", error="Fetch failed", extra=extra)
+
+    class Client:
+        def __enter__(self) -> Client:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            pass
+
+        def get_replies_main_page(self, **kwargs: Any) -> dict[str, Any]:
+            return {"replies": [], "cursor": {"is_end": True}}
+
+    def fail(self: Any, **kwargs: Any) -> None:
+        raise RuntimeError("Comment index failure")
+
+    monkeypatch.setattr(ArchiveDB, "upsert_comments", fail)
+    plan = build_repair_plan(target, state, only="metadata")
+    result = execute_repair_plan(plan, target, state, client_factory=lambda _: Client())
+    identity = "dynamic:987" if use_archive_key else "dynamic:17:987"
+    assert result.exit_code == 2
+    assert [(issue.item_id, issue.artifact_kind) for issue in result.unresolved] == [(identity, "index")]
+    assert store.load("comment", identity).index_status == "failed"
 
 
 @pytest.mark.parametrize("exception", [BilibiliRiskControlError("risk"), BilibiliAuthError("expired")])

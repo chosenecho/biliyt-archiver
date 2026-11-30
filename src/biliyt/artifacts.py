@@ -271,13 +271,15 @@ class ArtifactStore:
         With ``persist=False`` this is a pure read, including when files are malformed.
         Duplicate item IDs are discovered once per call; saved manifests suppress later imports.
         """
+        from .indexing import discover_legacy_video
+
         found = []
         seen: set[str] = set()
         for path in sorted(self.root.rglob("*.info.json")) if self.root.exists() else []:
             if ".biliyt" in path.relative_to(self.root).parts:
                 continue
             try:
-                metadata_path = self.relative(path)
+                self.relative(path)
                 info = json.loads(path.read_text(encoding="utf-8"))
                 if not isinstance(info, dict):
                     raise ValueError("Legacy metadata must be a JSON object")
@@ -287,17 +289,9 @@ class ArtifactStore:
                 if self.load("video", item_id):
                     seen.add(item_id)
                     continue
-                stem = path.name[:-len(".info.json")]
-                files = [Artifact("metadata", "complete", metadata_path), Artifact("subtitle", "unknown")]
-                for ext in ("mp4", "mkv", "webm"):
-                    media = path.with_name(f"{stem}.{ext}")
-                    if media.is_file():
-                        files.append(Artifact("media", "complete", self.relative(media)))
-                        break
-                manifest = ArtifactManifest(
-                    self.target_id, "video", item_id, public_url(info.get("webpage_url", "")),
-                    files, context={"metadata_path": metadata_path},
-                )
+                manifest = discover_legacy_video(self, path)
+                if not any(a.kind == "subtitle" for a in manifest.artifacts):
+                    manifest.artifacts.append(Artifact("subtitle", "unknown"))
                 if persist:
                     self.save(manifest)
                 found.append(manifest)
