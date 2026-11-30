@@ -635,6 +635,280 @@ def test_comment_failure_paths_are_relative_and_old_external_paths_rejected(tmp_
     assert not (tmp_path / "outside.json").exists()
 
 
+def test_sync_all_preserves_dynamic_progress_on_page_circuit(tmp_path):
+    target = _make_target(tmp_path)
+    state = StateStore(target.state_dir)
+
+    class Client(_FakeBilibiliClient):
+        def get_dynamics_page(self, uid, *, offset=""):
+            if offset:
+                raise BilibiliRiskControlError("page blocked", code=-352)
+            page = super().get_dynamics_page(uid, offset=offset)
+            page["items"] = page["items"][:1]
+            return page
+
+        def get_replies_main_page(self, **kwargs):
+            raise AssertionError("comments must stop after circuit")
+
+    client = Client()
+    result = BilibiliArchiver(state, client_factory=lambda _: client).sync_all(
+        target, only={"profile", "dynamics", "comments"}, full=True)
+    assert result["profile"].saved == 1
+    assert result["dynamics"].saved == 1
+    assert result["dynamics"].failed == 0
+    assert result["circuit_breaker"].failed == 1
+    assert sum(stats.failed for stats in result.values()) == 1
+    assert "comments" not in result
+    assert state.read_namespace_archive(target.id, "dynamics") == {"dyn_pinned"}
+    assert len(list((target.download_dir / "dynamics").glob("*/dynamic.json"))) == 1
+
+
+def test_sync_all_preserves_articles_on_auth_pagination(tmp_path):
+    from biliyt.bilibili.client import BilibiliAuthError
+
+    target = _make_target(tmp_path)
+    state = StateStore(target.state_dir)
+
+    class Client(_FakeBilibiliClient):
+        def get_articles_page(self, uid, *, pn=1, ps=30):
+            if pn > 1:
+                raise BilibiliAuthError("expired", code=-101)
+            return {"count": 31, "articles": [
+                {"id": 1, "title": "Broken"}, {"id": 987654, "title": "Saved"},
+            ] + [{}] * 28}
+
+        def get_article_html(self, cv_id):
+            if str(cv_id) == "1":
+                raise OSError("item fetch failed")
+            return super().get_article_html(cv_id)
+
+        def get_dynamics_page(self, *args, **kwargs):
+            raise AssertionError("later modules must stop")
+
+    result = BilibiliArchiver(state, client_factory=lambda _: Client()).sync_all(
+        target, only={"articles", "dynamics"}, full=True)
+    assert result["articles"].saved == 1
+    assert result["articles"].discovered == 2
+    assert result["articles"].failed == 1
+    assert len(result["articles"].errors) == 1
+    assert sum(stats.failed for stats in result.values()) == 2
+    assert len(state.load_failed(target.id)) == 1
+    assert "dynamics" not in result
+    assert state.read_namespace_archive(target.id, "articles") == {"cv987654"}
+
+
+def test_sync_all_preserves_favorite_folder_before_next_page_circuit(tmp_path):
+    target = _make_target(tmp_path)
+    state = StateStore(target.state_dir)
+
+    class Client(_FakeBilibiliClient):
+        def get_created_favorites(self, uid):
+            return {"list": [{"id": 777, "title": "Saved"}, {"id": 888, "title": "Blocked"}]}
+
+        def get_favorite_resources_page(self, media_id, *, pn=1, ps=20):
+            if media_id == 888 and pn == 2:
+                raise BilibiliRiskControlError("blocked", code=-352)
+            page = super().get_favorite_resources_page(media_id, pn=pn, ps=ps)
+            page["has_more"] = media_id == 888
+            return page
+
+    result = BilibiliArchiver(state, client_factory=lambda _: Client()).sync_all(
+        target, only={"favorites", "articles"}, full=True)
+    assert result["favorites"].saved == 1
+    assert result["favorites"].failed == 0
+    assert sum(stats.failed for stats in result.values()) == 1
+    assert "articles" not in result
+    assert state.read_namespace_archive(target.id, "favorites") == {"fav:777"}
+    assert len(list((target.download_dir / "favorites").glob("fav_*.json"))) == 1
+
+
+def test_sync_all_preserves_completed_comment_before_subreply_circuit(tmp_path):
+    from biliyt.bilibili.client import BilibiliAuthError
+
+    target = _make_target(tmp_path)
+    state = StateStore(target.state_dir)
+    target.download_dir.mkdir(parents=True)
+    for number in (1, 2):
+        (target.download_dir / f"{number}.info.json").write_text(
+            json.dumps({"id": f"av{number}", "aid": number, "title": str(number)}), encoding="utf-8")
+
+    class Client(_FakeBilibiliClient):
+        def get_sub_replies_page(self, **kwargs):
+            if str(kwargs["oid"]) == "1":
+                raise BilibiliAuthError("expired", code=-101)
+            return super().get_sub_replies_page(**kwargs)
+
+    result = BilibiliArchiver(state, client_factory=lambda _: Client()).sync_all(
+        target, only={"profile", "comments"}, full=True)
+    assert result["profile"].saved == 1
+    assert result["comments"].saved == 1
+    assert result["comments"].failed == 0
+    assert sum(stats.failed for stats in result.values()) == 1
+    assert state.read_namespace_archive(target.id, "comments") == {"video:2"}
+    assert (target.download_dir / "2.comments.json").exists()
+    assert not (target.download_dir / "1.comments.json").exists()
+
+
+def test_profile_circuit_is_counted_only_once(tmp_path):
+    from biliyt.bilibili.client import BilibiliAuthError
+
+    target = _make_target(tmp_path)
+
+    class Client(_FakeBilibiliClient):
+        def get_relation_stat(self, uid):
+            raise BilibiliAuthError("expired", code=-101)
+
+    result = BilibiliArchiver(StateStore(target.state_dir), client_factory=lambda _: Client()).sync_all(target)
+    assert result["profile"].saved == 0
+    assert result["profile"].failed == 0
+    assert sum(stats.failed for stats in result.values()) == 1
+    assert set(result) == {"profile", "circuit_breaker"}
+
+
+def test_sync_all_default_factory_uses_resolved_client_settings(tmp_path, monkeypatch):
+    target = _make_target(tmp_path)
+    captured = []
+
+    def client_factory(**kwargs):
+        captured.append(kwargs)
+        return _FakeBilibiliClient()
+
+    monkeypatch.setattr("biliyt.bilibili.archiver.BilibiliWebClient", client_factory)
+    result = BilibiliArchiver(StateStore(target.state_dir)).sync_all(target, only={"profile"})
+    assert result["profile"].saved == 1
+    assert captured == [{"cookies_file": target.auth.cookies_file, "proxy": target.proxy,
+                         "sleep_min": target.archive.api_sleep_min, "sleep_max": target.archive.api_sleep_max}]
+
+
+def test_real_archive_outputs_are_equivalent_after_repair_and_rebuild(tmp_path):
+    from dataclasses import asdict
+
+    from biliyt.artifacts import ArtifactStore
+    from biliyt.db import rebuild_database
+    from biliyt.downloader import SyncEngine, build_run_report
+    from biliyt.recovery import build_repair_plan, execute_repair_plan
+
+    target = _make_target(tmp_path)
+    state = StateStore(target.state_dir)
+    client = _FakeBilibiliClient()
+    archiver = BilibiliArchiver(state, client_factory=lambda _: client)
+
+    class VideoClient:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def extract_info(self, url, download=False):
+            return {"entries": [{"id": "BV17x411w7KC", "title": "Equivalence video",
+                                  "url": "https://www.bilibili.com/video/BV17x411w7KC"}]}
+
+        def add_post_processor(self, collector, when):
+            self.collector = collector
+
+        def download(self, urls):
+            folder = target.download_dir / "videos"
+            folder.mkdir(parents=True, exist_ok=True)
+            media = folder / "renamed.mkv"
+            metadata = folder / "renamed.info.json"
+            subtitle = folder / "renamed.zh-Hans.srt"
+            thumbnail = folder / "renamed.webp"
+            info = {"id": "BV17x411w7KC", "title": "Equivalence video", "description": "Archive needle"}
+            media.write_bytes(b"media")
+            metadata.write_text(json.dumps(info), encoding="utf-8")
+            subtitle.write_text("1\n00:00:01,000 --> 00:00:02,000\nSubtitle needle\n", encoding="utf-8")
+            thumbnail.write_bytes(b"thumbnail")
+            self.collector.run({**info, "filepath": str(media), "infojson_filename": str(metadata),
+                                "requested_subtitles": {"zh-Hans": {"filepath": str(subtitle)}},
+                                "thumbnails": [{"filepath": str(thumbnail)}]})
+            for hook in self.opts.get("progress_hooks", []):
+                hook({"status": "finished", "filename": str(media)})
+            return 0
+
+    engine = SyncEngine(state, ydl_factory=VideoClient, bili_archiver=archiver, sleeper=lambda _: None)
+    summary = engine.sync_target(target, only={"videos"}, full=True)
+    assert summary.downloaded == 1
+    modules = archiver.sync_all(target, full=True)
+    assert {name: stats.saved for name, stats in modules.items()} == {
+        "profile": 1, "favorites": 1, "articles": 1, "dynamics": 4, "comments": 6,
+    }
+    archiver.sync_all(target, only={"profile"})
+    report = build_run_report("sync", datetime.now(timezone.utc), [summary])
+    state.save_report(report)
+    database = target.state_dir / "biliyt.db"
+    with ArchiveDB(database) as db:
+        db.record_sync_run(mode=report.mode, started_at=report.started_at, finished_at=report.finished_at,
+                           summary_dict=asdict(report), run_id=report.run_id)
+
+    tables = ("videos", "dynamics", "articles", "comments", "favorites", "favorite_items",
+              "profiles", "profile_snapshots", "sync_runs")
+    ignored = {"id", "archived_at", "updated_at", "fetched_at", "started_at", "finished_at"}
+
+    def business_snapshot(path):
+        with ArchiveDB(path) as db:
+            rows = {}
+            for table in tables:
+                columns = [column[1] for column in db._conn.execute(f"PRAGMA table_info({table})")
+                           if column[1] not in ignored]
+                rows[table] = sorted(
+                    (tuple(row) for row in db._conn.execute(f"SELECT {','.join(columns)} FROM {table}")),
+                    key=repr)
+            rows["search"] = {
+                term: {(hit.target_id, hit.kind, hit.item_id) for hit in db.search(term, limit=1000)}
+                for term in ("needle", "测试", "动态", "UP主", "专栏")
+            }
+            return rows
+
+    baseline = business_snapshot(database)
+    with ArchiveDB(database) as db:
+        video = db._conn.execute(
+            "SELECT video_relpath,info_json_relpath,subtitle_relpath,thumbnail_relpath,subtitle_text FROM videos",
+        ).fetchone()
+        assert tuple(video) == ("videos/renamed.mkv", "videos/renamed.info.json",
+                                "videos/renamed.zh-Hans.srt", "videos/renamed.webp", "Subtitle needle")
+        assert {row[0] for row in db._conn.execute("SELECT DISTINCT carrier_kind FROM comments")} == {
+            "video", "dynamic", "article",
+        }
+        assert {row[0] for row in db._conn.execute("SELECT run_id FROM sync_runs")} == {report.run_id}
+        assert {row[0] for row in db._conn.execute("SELECT snapshot_id FROM profile_snapshots")} == {
+            manifest.item_id for manifest in ArtifactStore(target.download_dir, target.id).manifests()
+            if manifest.kind == "profile"
+        }
+    assert {kind for _, kind, _ in baseline["search"]["needle"]} == {"video", "subtitle"}
+    assert len(baseline["videos"]) == 1
+    assert len(baseline["comments"]) == 24  # six carriers, four distinct roots/sub-replies each
+    assert len(baseline["profile_snapshots"]) == 2
+    assert len(baseline["sync_runs"]) == 1
+    assert baseline["search"]["needle"]
+    store = ArtifactStore(target.download_dir, target.id)
+    manifests = store.manifests()
+    assert all(manifest.index_status == "complete" for manifest in manifests)
+    for manifest in manifests:
+        manifest.index_status = "pending"
+        store.save(manifest)
+    plan = build_repair_plan(target, state, only="index")
+    with state.acquire_sync_lock():
+        repaired = execute_repair_plan(plan, target, state,
+                                       client_factory=lambda _: (_ for _ in ()).throw(AssertionError("offline repair")))
+    assert repaired.failed == 0
+    assert repaired.completed == len(manifests)
+    assert business_snapshot(database) == baseline
+
+    empty = target.state_dir / "empty.db"
+    with state.acquire_sync_lock():
+        counts = rebuild_database(empty, [target])
+    assert counts[target.id]["comments"] == 24  # public counts retain comment-row semantics
+    assert business_snapshot(empty) == baseline
+    for _ in range(2):
+        with state.acquire_sync_lock():
+            rebuild_database(empty, [target], reset=True)
+        assert business_snapshot(empty) == baseline
+
+
 def test_profile_sync_normalizes_relative_bfs_top_photo(tmp_path: Path) -> None:
     from biliyt.artifacts import ArtifactStore
 

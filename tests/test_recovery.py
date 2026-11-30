@@ -129,6 +129,8 @@ def test_subtitles_use_skip_download_and_final_converted_paths(
             called.append(opts)
             assert opts["skip_download"] is True
             assert "download_archive" not in opts
+            assert "format" not in opts and "format_sort" not in opts
+            assert "merge_output_format" not in opts and "daterange" not in opts
             assert opts["writethumbnail"] is False
             assert opts["writeinfojson"] is False
             assert all(p["key"] == "FFmpegSubtitlesConvertor" for p in opts["postprocessors"])
@@ -449,9 +451,11 @@ def test_failure_queue_deduplicates_saved_items_and_retries_selected_records(
     calls = []
 
     class Engine:
-        def _download_single(self, target: Any, url: str, **kwargs: Any) -> tuple[str, str]:
+        def retry_video(self, target: Any, url: str, **kwargs: Any) -> Any:
+            from biliyt.downloader import VideoRetryResult
+
             calls.append(url)
-            return "downloaded", "ok"
+            return VideoRetryResult("downloaded", "ok")
 
     monkeypatch.setattr(state, "remove_failure", lambda *args, **kwargs: None)
     result = execute_repair_plan(plan, target, state, engine=Engine(), client_factory=no_network)
@@ -706,6 +710,181 @@ def test_favorite_and_comment_restore_metadata_or_markdown(
             assert calls == ["comments"]
     if not missing_raw:
         assert calls == []
+
+@pytest.mark.parametrize("only,in_scope", [
+    (None, True), ("all", True), ({"index", "metadata", "subtitles", "images"}, True), ("index", False),
+])
+def test_missing_media_remains_explicit_after_successful_index_and_is_idempotent(
+    archive: tuple[Any, StateStore, ArtifactStore], only: str | set[str] | None, in_scope: bool,
+) -> None:
+    target, state, store = archive
+    manifest = video(store)
+    store.resolve(manifest.artifacts[1].path).unlink()
+    plan = build_repair_plan(target, state, only=only)
+    assert plan.item_count == 1
+    assert plan.unresolved[0].artifact_kind == "media"
+    assert plan.unresolved[0].in_scope is in_scope
+    result = execute_repair_plan(plan, target, state, client_factory=no_network, ydl_factory=no_network)
+    assert result.completed == 1 and result.item_count == 1
+    assert result.unresolved_count == int(in_scope)
+    assert result.exit_code == (2 if in_scope else 0)
+    again = build_repair_plan(target, state, only=only)
+    assert not again.jobs
+    if in_scope:
+        assert again.item_count == 1 and again.unresolved_count == 1
+
+
+def test_limit_includes_unexecutable_items_and_reports_unselected_backlog(
+    archive: tuple[Any, StateStore, ArtifactStore],
+) -> None:
+    target, state, store = archive
+    first = video(store, "first")
+    first.index_status = "complete"
+    first.artifacts.append(Artifact("subtitle_embed", "pending", error="Needs remux"))
+    store.save(first)
+    second = video(store, "second", subtitle="pending")
+    plan = build_repair_plan(target, state, limit=1)
+    assert plan.item_count == 1 and plan.task_count == 0
+    assert plan.backlog_count == 1
+    assert [(i.item_id, i.artifact_kind) for i in plan.unresolved] == [("first", "subtitle_embed")]
+    result = execute_repair_plan(plan, target, state, client_factory=no_network, ydl_factory=no_network)
+    assert result.completed == 0 and result.unresolved_count == 1 and result.exit_code == 2
+    assert store.load("video", second.item_id).index_status == "pending"
+
+
+def test_error_message_alone_does_not_open_circuit(archive: tuple[Any, StateStore, ArtifactStore]) -> None:
+    target, state, store = archive
+    video(store, "first", subtitle="pending")
+    video(store, "second", subtitle="pending")
+    calls = []
+
+    def fail(opts: Any) -> Any:
+        calls.append(opts)
+        raise RuntimeError("Subtitle circuit diagram file is missing")
+
+    result = execute_repair_plan(build_repair_plan(target, state, only="subtitles"), target, state,
+                                 ydl_factory=fail, client_factory=no_network)
+    assert result.circuit_open is False
+    assert result.failed == 2 and result.skipped == 0 and len(calls) == 2
+    assert result.exit_code == 2 and result.unresolved_count == 2
+
+
+@pytest.mark.parametrize("only", [None, "subtitles"])
+def test_attachment_success_with_failed_index_still_fails_repair(
+    archive: tuple[Any, StateStore, ArtifactStore], only: str | None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target, state, store = archive
+    manifest = video(store, subtitle="pending")
+
+    class YDL:
+        def __init__(self, opts: Any) -> None:
+            pass
+
+        def __enter__(self) -> Any:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            pass
+
+        def extract_info(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            return {"id": manifest.item_id}  # Source has no subtitles: resolved as unavailable.
+
+    with ArchiveDB(state.state_dir / "biliyt.db") as db:
+        def fail(**kwargs: Any) -> None:
+            raise RuntimeError("Index disk failure")
+
+        monkeypatch.setattr(db, "upsert_video", fail)
+        result = execute_repair_plan(build_repair_plan(target, state, only=only), target, state,
+                                     db=db, ydl_factory=YDL, client_factory=no_network)
+    assert result.completed == 1 and result.failed == 1 and result.exit_code == 2
+    assert result.item_count == 1
+    assert any(issue.artifact_kind == "index" and issue.in_scope for issue in result.unresolved)
+    assert store.load("video", manifest.item_id).index_status == "failed"
+
+
+@pytest.mark.parametrize("reason", ["auth", "risk_control"])
+def test_public_video_retry_circuit_reason_skips_next_network_job(
+    archive: tuple[Any, StateStore, ArtifactStore], reason: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from biliyt.downloader import VideoRetryResult
+
+    target, state, store = archive
+    records = [FailedRecord(target.id, "bilibili", f"https://example.com/{item}", item)
+               for item in ("first", "second")]
+    monkeypatch.setattr(state, "load_failed", lambda *args: records)
+    calls = []
+
+    class Engine:
+        def retry_video(self, target: Any, url: str, **kwargs: Any) -> VideoRetryResult:
+            calls.append(url)
+            return VideoRetryResult("failed", "Authentication or risk failure", reason)
+
+    result = execute_repair_plan(build_repair_plan(target, state), target, state, engine=Engine())
+    assert result.failed == 1 and result.skipped == 1 and result.completed == 0
+    assert result.circuit_reason == reason and result.exit_code == 2
+    assert result.unresolved_count == 2
+    assert {issue.item_id for issue in result.unresolved} == {"first", "second"}
+    assert len(calls) == 1
+
+
+def test_restored_media_clears_pending_and_refreshes_index_once(
+    archive: tuple[Any, StateStore, ArtifactStore],
+) -> None:
+    target, state, store = archive
+    manifest = video(store)
+    media = store.resolve(manifest.artifacts[1].path)
+    media.unlink()
+    result = execute_repair_plan(build_repair_plan(target, state), target, state, client_factory=no_network)
+    assert result.unresolved_count == 1
+    media.write_bytes(b"restored-backup")
+    plan = build_repair_plan(target, state)
+    assert [job.action for job in plan.jobs] == ["index"]
+    assert not any(issue.artifact_kind == "media" for issue in plan.unresolved)
+    result = execute_repair_plan(plan, target, state, client_factory=no_network)
+    assert result.exit_code == 0 and result.unresolved_count == 0
+    repaired = store.load("video", manifest.item_id)
+    assert repaired.artifacts[1].status == "complete"
+    assert not build_repair_plan(target, state).jobs
+
+
+@pytest.mark.parametrize("only,in_scope", [(None, True), ("index", False)])
+def test_unsupported_artifact_is_reported_without_network_or_invented_task(
+    archive: tuple[Any, StateStore, ArtifactStore], only: str | None, in_scope: bool,
+) -> None:
+    target, state, store = archive
+    manifest = video(store)
+    manifest.artifacts.append(Artifact("thumbnail", "pending", error="Thumbnail is missing"))
+    store.save(manifest)
+    plan = build_repair_plan(target, state, only=only)
+    assert [job.action for job in plan.jobs] == ["index"]
+    result = execute_repair_plan(plan, target, state, client_factory=no_network, ydl_factory=no_network)
+    assert result.exit_code == (2 if in_scope else 0)
+    issue = next(issue for issue in result.unresolved if issue.artifact_kind == "thumbnail")
+    assert issue.in_scope is in_scope and issue.next_action
+
+
+def test_file_disappearing_during_index_invalidates_index_for_next_repair(
+    archive: tuple[Any, StateStore, ArtifactStore], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target, state, store = archive
+    manifest = video(store)
+    media = store.resolve(manifest.artifacts[1].path)
+    with ArchiveDB(state.state_dir / "biliyt.db") as db:
+        upsert = db.upsert_video
+
+        def remove_after_index(**kwargs: Any) -> None:
+            upsert(**kwargs)
+            media.unlink()
+
+        monkeypatch.setattr(db, "upsert_video", remove_after_index)
+        result = execute_repair_plan(build_repair_plan(target, state), target, state, db=db)
+    assert result.completed == 1 and result.failed == 0 and result.exit_code == 2
+    assert {issue.artifact_kind for issue in result.unresolved} == {"media", "index"}
+    assert store.load("video", manifest.item_id).index_status == "pending"
+    again = build_repair_plan(target, state)
+    assert [job.action for job in again.jobs] == ["index"]
+    execute_repair_plan(again, target, state, client_factory=no_network)
+    assert not build_repair_plan(target, state).jobs
 
 
 def test_profile_repair_recovers_legacy_relative_bfs_banner_with_empty_source_url(

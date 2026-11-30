@@ -58,6 +58,13 @@ class TargetRunSummary:
     index_failed: int = 0
     pending_repair: int = 0
     warnings: list[str] = field(default_factory=list)
+    repair_completed: int = 0
+    repair_failed: int = 0
+    repair_skipped: int = 0
+    repair_item_count: int = 0
+    repair_unresolved_count: int = 0
+    repair_unresolved: list[dict[str, object]] = field(default_factory=list)
+    repair_backlog_count: int = 0
 
 
 @dataclass

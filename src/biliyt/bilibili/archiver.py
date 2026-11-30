@@ -21,6 +21,7 @@ from .client import (
     BilibiliRiskControlError,
     BilibiliWebClient,
 )
+from .identifiers import bv_to_av
 from .render import (
     ImageLocalizer,
     extract_dynamic_image_urls,
@@ -37,30 +38,6 @@ from .render import (
     render_profile_markdown,
     sanitize_filename,
 )
-
-# Official Bilibili BV1 -> AV (aid) conversion constants (2023+ algorithm).
-_BV_XOR_CODE = 23442827791579
-_BV_MASK_CODE = 2251799813685247  # (1 << 51) - 1
-_BV_BASE = 58
-_BV_ALPHABET = "FcwAPNKTMug3GV5Lj7EJnHpWsx4tb8haYeviqBz6rkCy12mUSDQX9RdoZf"
-
-
-def bv_to_av(bvid: str) -> int | None:
-    """Convert a modern Bilibili BV1... string to numeric aid without network requests."""
-    cleaned = (bvid or "").strip()
-    if len(cleaned) != 12 or not cleaned.startswith("BV1"):
-        return None
-    chars = list(cleaned)
-    chars[3], chars[9] = chars[9], chars[3]
-    chars[4], chars[7] = chars[7], chars[4]
-    tmp = 0
-    try:
-        for ch in chars[3:]:
-            tmp = tmp * _BV_BASE + _BV_ALPHABET.index(ch)
-    except ValueError:
-        return None
-    return (tmp & _BV_MASK_CODE) ^ _BV_XOR_CODE
-
 
 _COMMENT_REFRESH_MIN_INTERVAL = timedelta(hours=12)
 
@@ -139,6 +116,17 @@ class ExtendedModuleStats:
         }
 
 
+class _ModuleInterrupted(Exception):
+    """Carry committed module progress without counting the circuit twice."""
+
+    def __init__(self, module: str, stats: ExtendedModuleStats,
+                 cause: BilibiliRiskControlError | BilibiliAuthError) -> None:
+        super().__init__(str(cause))
+        self.module = module
+        self.stats = stats
+        self.cause = cause
+
+
 @dataclass
 class ExtendedProbeSummary:
     uid: int | None = None
@@ -163,6 +151,16 @@ class _CommentCarrier:
     published_at: datetime | None = None
 
 
+def create_bilibili_client(target: ResolvedTarget) -> BilibiliWebClient:
+    """Create the common authenticated, throttled client for a resolved target."""
+    return BilibiliWebClient(
+        cookies_file=target.auth.cookies_file,
+        proxy=target.proxy,
+        sleep_min=target.archive.api_sleep_min,
+        sleep_max=target.archive.api_sleep_max,
+    )
+
+
 class BilibiliArchiver:
     """Orchestrates archiving of Bilibili profile, dynamics, articles, favorites, and comments."""
 
@@ -179,12 +177,7 @@ class BilibiliArchiver:
 
     @staticmethod
     def _default_client_factory(target: ResolvedTarget) -> BilibiliWebClient:
-        return BilibiliWebClient(
-            cookies_file=target.auth.cookies_file,
-            proxy=target.proxy,
-            sleep_min=target.archive.api_sleep_min,
-            sleep_max=target.archive.api_sleep_max,
-        )
+        return create_bilibili_client(target)
 
     def _emit(self, event: str, **payload: Any) -> None:
         if self._on_event:
@@ -197,11 +190,13 @@ class BilibiliArchiver:
 
     def _commit_manifest(
         self, target: ResolvedTarget, *, kind: str, item_id: str, source_url: str,
-        metadata_path: Path, markdown_path: Path, index: Callable[[Any], None],
+        metadata_path: Path, markdown_path: Path,
         localizer: ImageLocalizer | None = None, image_dir: Path | None = None,
         context: dict[str, Any] | None = None, extra_artifacts: list[Artifact] | None = None,
     ) -> None:
         """Commit files before indexing; index failures remain repairable, saved content."""
+        from ..indexing import index_saved_item
+
         store = ArtifactStore(target.download_dir, target.id)
         artifacts = [Artifact("metadata", "complete", store.relative(metadata_path)),
                      Artifact("markdown", "complete", store.relative(markdown_path))]
@@ -220,7 +215,7 @@ class BilibiliArchiver:
         store.save(manifest)
         try:
             with self._open_db() as db:
-                index(db)
+                index_saved_item(db, target, manifest)
         except Exception as exc:
             manifest.index_status = "failed"
             manifest.index_error = clean_error(exc)
@@ -385,26 +380,11 @@ class BilibiliArchiver:
                 source_url=f"https://space.bilibili.com/{uid}/",
                 metadata_path=snapshot_path, markdown_path=snapshot_markdown,
                 localizer=localizer, image_dir=profile_dir / "assets",
-                index=lambda db: db.upsert_profile(
-                    target_id=target.id,
-                    platform=target.platform.value,
-                    uid=uid,
-                    user_info=user_info,
-                    relation_stat=relation_stat,
-                    upstat=upstat,
-                    collections=collections,
-                    avatar_relpath=f"profile/{avatar_rel}" if avatar_rel else None,
-                    banner_relpath=f"profile/{banner_rel}" if banner_rel else None,
-                    fetched_at=fetched_at,
-                    snapshot_id=snapshot_id,
-                ),
             )
             stats.saved = 1
         except (BilibiliRiskControlError, BilibiliAuthError) as exc:
-            stats.failed = 1
-            stats.errors.append(clean_error(exc))
             self._emit("ext_module_done", target=target, module="profile", stats=stats)
-            raise
+            raise _ModuleInterrupted("profile", stats, exc) from exc
         except Exception as exc:
             stats.failed = 1
             stats.errors.append(clean_error(exc))
@@ -443,19 +423,10 @@ class BilibiliArchiver:
         md_text = render_dynamic_markdown(item, image_map)
         _write_json(folder / "dynamic.json", item)
         _write_text(folder / "dynamic.md", md_text)
-        rel_folder = folder.relative_to(target.download_dir).as_posix()
-        rel_imgs = [f"{rel_folder}/{rel}" for rel in image_map.values()]
         self._commit_manifest(
             target, kind="dynamic", item_id=dyn_id, source_url=f"https://t.bilibili.com/{dyn_id}",
             metadata_path=folder / "dynamic.json", markdown_path=folder / "dynamic.md",
             localizer=localizer, image_dir=folder / "images",
-            index=lambda db: db.upsert_dynamic(
-                target_id=target.id,
-                item=item,
-                markdown_content=md_text,
-                images_relpaths=rel_imgs,
-                folder_relpath=rel_folder,
-            ),
         )
         return folder
 
@@ -481,7 +452,11 @@ class BilibiliArchiver:
         stop = False
 
         while not stop:
-            page = client.get_dynamics_page(uid, offset=offset)
+            try:
+                page = client.get_dynamics_page(uid, offset=offset)
+            except (BilibiliRiskControlError, BilibiliAuthError) as exc:
+                self._emit("ext_module_done", target=target, module="dynamics", stats=stats)
+                raise _ModuleInterrupted("dynamics", stats, exc) from exc
             items = [it for it in (page.get("items") or []) if isinstance(it, dict)]
             if not items:
                 break
@@ -521,8 +496,9 @@ class BilibiliArchiver:
                     archived.add(dyn_id)
                     self.state.remove_failure(target.id, f"https://t.bilibili.com/{dyn_id}", item_type="dynamic")
                     stats.saved += 1
-                except (BilibiliRiskControlError, BilibiliAuthError):
-                    raise
+                except (BilibiliRiskControlError, BilibiliAuthError) as exc:
+                    self._emit("ext_module_done", target=target, module="dynamics", stats=stats)
+                    raise _ModuleInterrupted("dynamics", stats, exc) from exc
                 except Exception as exc:
                     stats.failed += 1
                     stats.errors.append(f"dynamic {dyn_id}: {clean_error(exc)}")
@@ -634,20 +610,11 @@ class BilibiliArchiver:
         )
         _write_json(folder / "article.json", payload)
         _write_text(folder / "article.md", md_text)
-        rel_folder = folder.relative_to(target.download_dir).as_posix()
-        rel_imgs = [f"{rel_folder}/{rel}" for rel in image_map.values()]
         self._commit_manifest(
             target, kind="article", item_id=f"cv{cv_id}",
             source_url=f"https://www.bilibili.com/read/cv{cv_id}",
             metadata_path=folder / "article.json", markdown_path=folder / "article.md",
             localizer=localizer, image_dir=folder / "images",
-            index=lambda db: db.upsert_article(
-                target_id=target.id,
-                payload=payload,
-                markdown_content=md_text,
-                images_relpaths=rel_imgs,
-                folder_relpath=rel_folder,
-            ),
         )
         return folder
 
@@ -673,7 +640,11 @@ class BilibiliArchiver:
         pending_seen = 0
         stop = False
         while not stop:
-            page = client.get_articles_page(uid, pn=pn, ps=ps)
+            try:
+                page = client.get_articles_page(uid, pn=pn, ps=ps)
+            except (BilibiliRiskControlError, BilibiliAuthError) as exc:
+                self._emit("ext_module_done", target=target, module="articles", stats=stats)
+                raise _ModuleInterrupted("articles", stats, exc) from exc
             articles = [a for a in (page.get("articles") or []) if isinstance(a, dict)]
             if not articles:
                 break
@@ -714,8 +685,9 @@ class BilibiliArchiver:
                         item_type="article",
                     )
                     stats.saved += 1
-                except (BilibiliRiskControlError, BilibiliAuthError):
-                    raise
+                except (BilibiliRiskControlError, BilibiliAuthError) as exc:
+                    self._emit("ext_module_done", target=target, module="articles", stats=stats)
+                    raise _ModuleInterrupted("articles", stats, exc) from exc
                 except Exception as exc:
                     stats.failed += 1
                     stats.errors.append(f"article cv{cv_id}: {clean_error(exc)}")
@@ -754,7 +726,11 @@ class BilibiliArchiver:
         stats = ExtendedModuleStats()
         self._emit("ext_module_start", target=target, module="favorites")
 
-        data = client.get_created_favorites(uid)
+        try:
+            data = client.get_created_favorites(uid)
+        except (BilibiliRiskControlError, BilibiliAuthError) as exc:
+            self._emit("ext_module_done", target=target, module="favorites", stats=stats)
+            raise _ModuleInterrupted("favorites", stats, exc) from exc
         folders = [f for f in (data.get("list") or []) if isinstance(f, dict)]
         stats.discovered = len(folders)
 
@@ -819,11 +795,6 @@ class BilibiliArchiver:
                     target, kind="favorite", item_id=str(media_id),
                     source_url=f"https://www.bilibili.com/medialist/detail/ml{media_id}",
                     metadata_path=json_path, markdown_path=md_path,
-                    index=lambda db: db.upsert_favorite_folder(
-                        target_id=target.id,
-                        folder=folder,
-                        medias=medias,
-                    ),
                 )
                 self.state.append_namespace_archive(
                     target.id,
@@ -834,8 +805,9 @@ class BilibiliArchiver:
                 )
                 index_entries.append(folder_copy)
                 stats.saved += 1
-            except (BilibiliRiskControlError, BilibiliAuthError):
-                raise
+            except (BilibiliRiskControlError, BilibiliAuthError) as exc:
+                self._emit("ext_module_done", target=target, module="favorites", stats=stats)
+                raise _ModuleInterrupted("favorites", stats, exc) from exc
             except Exception as exc:
                 stats.failed += 1
                 stats.errors.append(f"favorite {media_id}: {clean_error(exc)}")
@@ -1216,16 +1188,6 @@ class BilibiliArchiver:
                     metadata_path=carrier.json_path, markdown_path=carrier.md_path,
                     context={"carrier_kind": carrier_kind_singular, "oid": carrier.oid,
                              "rtype": carrier.rtype, "title": carrier.title},
-                    index=lambda db: db.upsert_comments(
-                        target_id=target.id,
-                        carrier_kind=carrier_kind_singular,
-                        oid=carrier.oid,
-                        rtype=carrier.rtype,
-                        carrier_title=carrier.title,
-                        source_url=carrier.source_url,
-                        bundle=bundle,
-                        up_uid=uid,
-                    ),
                 )
                 fetched_iso = _utc_now_iso()
                 self.state.append_namespace_archive(
@@ -1238,8 +1200,9 @@ class BilibiliArchiver:
                 archived_meta[carrier.archive_key] = fetched_iso
                 self.state.remove_failure(target.id, carrier.source_url, item_type="comment")
                 stats.saved += 1
-            except (BilibiliRiskControlError, BilibiliAuthError):
-                raise
+            except (BilibiliRiskControlError, BilibiliAuthError) as exc:
+                self._emit("ext_module_done", target=target, module="comments", stats=stats)
+                raise _ModuleInterrupted("comments", stats, exc) from exc
             except Exception as exc:
                 stats.failed += 1
                 stats.errors.append(f"comment {carrier.archive_key}: {clean_error(exc)}")
@@ -1346,8 +1309,13 @@ class BilibiliArchiver:
                         dry_run=dry_run,
                         refresh=refresh_comments,
                     )
+            except _ModuleInterrupted as interrupted:
+                results[interrupted.module] = interrupted.stats
+                results["circuit_breaker"] = ExtendedModuleStats(
+                    failed=1, errors=[clean_error(interrupted.cause)],
+                )
             except (BilibiliRiskControlError, BilibiliAuthError) as exc:
-                results.setdefault("circuit_breaker", ExtendedModuleStats(failed=1, errors=[str(exc)]))
+                results.setdefault("circuit_breaker", ExtendedModuleStats(failed=1, errors=[clean_error(exc)]))
 
         return results
 
@@ -1420,16 +1388,6 @@ class BilibiliArchiver:
                         source_url=record.url, metadata_path=json_path, markdown_path=md_path,
                         context={"carrier_kind": carrier_kind_singular, "oid": oid,
                                  "rtype": rtype, "title": title},
-                        index=lambda db: db.upsert_comments(
-                            target_id=target.id,
-                            carrier_kind=carrier_kind_singular,
-                            oid=oid,
-                            rtype=rtype,
-                            carrier_title=title,
-                            source_url=record.url,
-                            bundle=bundle,
-                            up_uid=uid,
-                        ),
                     )
                     if archive_key:
                         self.state.append_namespace_archive(

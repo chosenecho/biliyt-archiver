@@ -230,6 +230,13 @@ class ArtifactStore:
                 artifact.status = "pending"
                 artifact.error = "Local artifact is missing"
                 manifest.index_status = "pending"
+            elif (artifact.status == "pending" and artifact.error == "Local artifact is missing"
+                  and artifact.path and self.resolve(artifact.path).is_file()):
+                # Only a previously complete local file can be restored this way;
+                # mere file existence must not erase an uncompleted download failure.
+                artifact.status = "complete"
+                artifact.error = ""
+                manifest.index_status = "pending"
         return manifest
 
     def load(self, kind: str, item_id: str) -> ArtifactManifest | None:
