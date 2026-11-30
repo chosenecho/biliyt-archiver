@@ -253,7 +253,7 @@ def sync(
     config: Path = typer.Option(Path("config.yaml"), "--config", "-c", help="配置文件路径"),
     target: Optional[list[str]] = typer.Option(None, "--target", "-t", help="仅同步指定 target id（可多次传入）"),
     platform: Optional[Platform] = typer.Option(None, "--platform", "-p", help="仅同步指定平台"),
-    limit: Optional[int] = typer.Option(None, "--limit", "-n", min=1, help="限制每个目标本次最多新下载/新保存数量（可与 --full 联用分批回溯历史）"),
+    limit: Optional[int] = typer.Option(None, "--limit", "-n", min=1, help="限制每目标本次成功下载候选/新保存条目数；视频分 P 按候选计数，失败或过滤不占名额（可与 --full 联用）"),
     only: Optional[str] = typer.Option(
         None,
         "--only",
@@ -524,11 +524,14 @@ def repair(
     target: Optional[list[str]] = typer.Option(None, "--target", "-t", help="仅修复指定目标（可多次传入）"),
     only: Optional[str] = typer.Option(None, "--only", help="逗号分隔：index,metadata,subtitles,images"),
     apply: bool = typer.Option(False, "--apply", help="执行修复；默认只预览，不写入、不联网"),
-    limit: Optional[int] = typer.Option(None, "--limit", "-n", min=1, help="每目标最多处理条目数"),
+    limit: Optional[int] = typer.Option(None, "--limit", "-n", help="每目标最多处理条目数（正整数）"),
 ) -> None:
     """预览或补齐已归档条目的附件、元数据和索引。"""
     from .recovery import build_repair_plan, execute_repair_plan
 
+    if limit is not None and limit < 1:
+        console.print("[red]--limit 必须为正整数[/red]")
+        raise typer.Exit(code=1)
     wanted = {part.strip() for part in only.split(",") if part.strip()} if only else None
     if wanted is not None and (not wanted or wanted - {"index", "metadata", "subtitles", "images"}):
         console.print("[red]--only 支持 index,metadata,subtitles,images[/red]")
@@ -557,25 +560,27 @@ def repair(
                 for job in plan.jobs:
                     table.add_row(job.item_id, job.action, "是" if job.requires_network else "否", rich_escape(job.reason))
                 console.print(table)
-                deferred = [m for m in plan.manifests if any(
-                    a.kind == "subtitle_embed" and a.status in {"pending", "failed"} for a in m.artifacts
-                )] if wanted is None or "subtitles" in wanted else []
-                for manifest in deferred:
-                    console.print(f"[yellow]{rich_escape(manifest.item_id)}: 嵌入字幕仍待重封装，当前只补独立字幕文件。[/yellow]")
-                if apply:
-                    failed += len(deferred)
+                console.print(f"涉及条目 {plan.item_count} | 任务 {plan.task_count} | 未选积压 {plan.backlog_count}")
+                if not apply:
+                    for issue in plan.unresolved:
+                        scope = "范围内" if issue.in_scope else "范围外"
+                        console.print(f"[yellow]{rich_escape(issue.item_id)} ({scope}, {issue.artifact_kind}): "
+                                      f"{rich_escape(issue.reason)}；{rich_escape(issue.next_action)}[/yellow]")
                 for error in plan.errors:
                     console.print(f"[yellow]{rich_escape(clean_error(error))}[/yellow]")
                 if not apply:
                     failed += len(plan.errors)
                     continue
                 result = execute_repair_plan(plan, t, state)
-                failed += result.failed
+                failed += bool(result.exit_code)
                 summary = TargetRunSummary(
                     t.id, t.name, t.platform.value, t.url,
-                    downloaded=result.completed, failed=result.failed,
-                    errors=[clean_error(e) for e in result.errors],
-                    warnings=[f"{m.item_id}: 嵌入字幕仍待重封装" for m in deferred],
+                    failed=result.failed, errors=[clean_error(e) for e in result.errors],
+                    repair_completed=result.completed, repair_failed=result.failed,
+                    repair_skipped=result.skipped, repair_item_count=result.item_count,
+                    repair_unresolved_count=result.unresolved_count,
+                    repair_unresolved=[asdict(issue) for issue in result.unresolved],
+                    repair_backlog_count=result.backlog_count,
                 )
                 try:
                     stats = ArtifactStore(t.download_dir, t.id).stats()
@@ -587,7 +592,12 @@ def repair(
                     summary.failed += 1
                     failed += 1
                 summaries.append(summary)
-                console.print(f"完成 {result.completed} | 失败 {result.failed} | 跳过 {result.skipped}")
+                console.print(f"任务完成 {result.completed} | 失败 {result.failed} | 跳过 {result.skipped} | "
+                              f"涉及条目 {result.item_count} | 范围内未解决条目 {result.unresolved_count}")
+                for issue in result.unresolved:
+                    scope = "范围内" if issue.in_scope else "范围外"
+                    console.print(f"[yellow]{rich_escape(issue.item_id)} ({scope}, {issue.artifact_kind}): "
+                                  f"{rich_escape(issue.reason)}；{rich_escape(issue.next_action)}[/yellow]")
                 for error in result.errors:
                     console.print(f"[yellow]{rich_escape(clean_error(error))}[/yellow]")
             if apply:

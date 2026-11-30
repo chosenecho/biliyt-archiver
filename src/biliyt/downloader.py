@@ -11,17 +11,25 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 import yt_dlp
 from yt_dlp.postprocessor.common import PostProcessor
 
 from .artifacts import Artifact, ArtifactManifest, ArtifactStore, DownloadResult, clean_error, video_source_url
 from .bilibili.archiver import BilibiliArchiver, ExtendedProbeSummary
+from .bilibili.client import BilibiliAuthError, BilibiliRiskControlError
 from .config import ResolvedTarget
 from .options import build_daterange, build_download_opts, build_probe_opts, evaluate_video_filters
 from .platform import Platform
 from .state import RunReport, StateStore, TargetRunSummary
+
+
+@dataclass(frozen=True)
+class VideoRetryResult:
+    outcome: Literal["downloaded", "filtered", "archived", "failed"]
+    detail: str
+    circuit_reason: Literal["auth", "risk_control"] | None = None
 
 
 @dataclass
@@ -326,6 +334,18 @@ class SyncEngine:
 
         return result
 
+    def retry_video(
+        self, target: ResolvedTarget, url: str,
+        video_id: str | None = None, title: str | None = None,
+    ) -> VideoRetryResult:
+        """Retry one video, retaining typed Bilibili circuit reasons for callers."""
+        try:
+            outcome, detail = self._download_single(target, url, video_id=video_id, title=title)
+        except (BilibiliAuthError, BilibiliRiskControlError) as exc:
+            reason: Literal["auth", "risk_control"] = "auth" if isinstance(exc, BilibiliAuthError) else "risk_control"
+            return VideoRetryResult("failed", clean_error(exc), reason)
+        return VideoRetryResult(outcome, detail)
+
     def _download_single(
         self,
         target: ResolvedTarget,
@@ -333,7 +353,7 @@ class SyncEngine:
         *,
         video_id: str | None = None,
         title: str | None = None,
-    ) -> tuple[str, str]:
+    ) -> tuple[Literal["downloaded", "filtered", "archived", "failed"], str]:
         """Download one candidate URL. Returns `(outcome, detail)` where outcome in {'downloaded','filtered','archived','failed'}."""
         target.download_dir.mkdir(parents=True, exist_ok=True)
         if target.temp_dir is not None:
@@ -388,6 +408,8 @@ class SyncEngine:
                 with self._ydl_factory(opts) as ydl:
                     collect(ydl)
                     ydl.download([url])
+            except (BilibiliAuthError, BilibiliRiskControlError):
+                raise
             except yt_dlp.utils.DownloadError as exc:
                 err_msg = clean_error(exc)
                 if _is_subtitle_download_error(err_msg) and (
@@ -407,7 +429,9 @@ class SyncEngine:
                         with self._ydl_factory(fallback_opts) as ydl:
                             collect(ydl)
                             ydl.download([url])
-                    except Exception as fallback_exc:
+                    except (BilibiliAuthError, BilibiliRiskControlError):
+                        raise
+                    except (OSError, yt_dlp.utils.YoutubeDLError) as fallback_exc:
                         _merge_temp_archive()
                         fb_msg = clean_error(fallback_exc)
                         self.state.record_failure(
@@ -430,7 +454,7 @@ class SyncEngine:
                         error=err_msg,
                     )
                     return "failed", err_msg
-            except Exception as exc:
+            except (OSError, yt_dlp.utils.YoutubeDLError) as exc:
                 _merge_temp_archive()
                 err_msg = clean_error(exc)
                 self.state.record_failure(
@@ -487,7 +511,8 @@ class SyncEngine:
         results: list[DownloadResult] | None = None, source_url: str = "", subtitle_error: str = "",
     ) -> None:
         """Persist actual artifact coordinates before attempting the derived SQLite index."""
-        from .db import ArchiveDB, index_video_info_file
+        from .db import ArchiveDB
+        from .indexing import index_saved_item
 
         store = ArtifactStore(target.download_dir, target.id)
         collected = {r.item_id: r for r in (results or []) if r.item_id}
@@ -549,11 +574,7 @@ class SyncEngine:
                     raise ValueError("下载完成但未获取元数据文件路径")
                 with self._db_lock:
                     with ArchiveDB(self.state.state_dir / "biliyt.db") as db:
-                        paths = {"media": result.media_path, "thumbnail": result.thumbnail_path}
-                        if result.subtitle_paths:
-                            paths["subtitle"] = next(iter(result.subtitle_paths.values()))
-                        if not index_video_info_file(db, target, result.info_path, paths=paths):
-                            raise ValueError("元数据格式异常，索引待重试")
+                        index_saved_item(db, target, manifest)
                 manifest.index_status = "complete"
             except Exception as exc:
                 manifest.index_status = "failed"
@@ -725,11 +746,13 @@ class SyncEngine:
                                         video_id=item.video_id,
                                         title=item.title,
                                     )
-                                finally:
+                                except BaseException:
                                     with queue_lock:
                                         in_flight -= 1
+                                    raise
 
                                 with queue_lock:
+                                    in_flight -= 1
                                     if outcome == "downloaded":
                                         v_downloaded += 1
                                     elif outcome == "filtered":

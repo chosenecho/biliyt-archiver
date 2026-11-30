@@ -15,10 +15,10 @@ from pathlib import Path
 from typing import Any
 
 from .atomic_io import atomic_write_json
-from .bilibili.archiver import bv_to_av
+from .bilibili.identifiers import bv_to_av
 from .bilibili.render import format_unix_date, format_unix_ts
 from .config import ResolvedTarget
-from .platform import Platform, extract_bilibili_uid
+from .platform import Platform
 
 SCHEMA_VERSION = 2
 
@@ -528,6 +528,7 @@ class ArchiveDB:
         banner_relpath: str | None = None,
         fetched_at: str | None = None,
         snapshot_id: str | None = None,
+        replace_artifacts: bool = False,
     ) -> None:
         ts = _canonical_timestamp(fetched_at) if fetched_at else _utc_now_iso()
         snapshot_id = snapshot_id or _stable_id("profile", {
@@ -560,8 +561,8 @@ class ArchiveDB:
                     following=excluded.following,
                     archive_views=excluded.archive_views,
                     likes=excluded.likes,
-                    avatar_relpath=COALESCE(excluded.avatar_relpath, profiles.avatar_relpath),
-                    banner_relpath=COALESCE(excluded.banner_relpath, profiles.banner_relpath),
+                    avatar_relpath=CASE WHEN ? THEN excluded.avatar_relpath ELSE COALESCE(excluded.avatar_relpath, profiles.avatar_relpath) END,
+                    banner_relpath=CASE WHEN ? THEN excluded.banner_relpath ELSE COALESCE(excluded.banner_relpath, profiles.banner_relpath) END,
                     collections_json=excluded.collections_json,
                     raw_json=excluded.raw_json,
                     updated_at=excluded.updated_at
@@ -585,6 +586,7 @@ class ArchiveDB:
                     json.dumps(collections or [], ensure_ascii=False),
                     json.dumps(user_info, ensure_ascii=False),
                     ts,
+                    replace_artifacts, replace_artifacts,
                 ),
             )
             self._conn.execute(
@@ -607,6 +609,7 @@ class ArchiveDB:
         info_json_relpath: str | None = None,
         subtitle_relpath: str | None = None,
         thumbnail_relpath: str | None = None,
+        replace_artifacts: bool = False,
     ) -> None:
         video_id = str(info.get("id") or info.get("display_id") or "")
         if not video_id:
@@ -642,11 +645,11 @@ class ArchiveDB:
                     like_count=excluded.like_count,
                     comment_count=excluded.comment_count,
                     webpage_url=excluded.webpage_url,
-                    subtitle_text=CASE WHEN length(excluded.subtitle_text) > 0 THEN excluded.subtitle_text ELSE videos.subtitle_text END,
-                    video_relpath=COALESCE(excluded.video_relpath, videos.video_relpath),
-                    info_json_relpath=COALESCE(excluded.info_json_relpath, videos.info_json_relpath),
-                    subtitle_relpath=COALESCE(excluded.subtitle_relpath, videos.subtitle_relpath),
-                    thumbnail_relpath=COALESCE(excluded.thumbnail_relpath, videos.thumbnail_relpath),
+                    subtitle_text=CASE WHEN ? OR length(excluded.subtitle_text) > 0 THEN excluded.subtitle_text ELSE videos.subtitle_text END,
+                    video_relpath=CASE WHEN ? THEN excluded.video_relpath ELSE COALESCE(excluded.video_relpath, videos.video_relpath) END,
+                    info_json_relpath=CASE WHEN ? THEN excluded.info_json_relpath ELSE COALESCE(excluded.info_json_relpath, videos.info_json_relpath) END,
+                    subtitle_relpath=CASE WHEN ? THEN excluded.subtitle_relpath ELSE COALESCE(excluded.subtitle_relpath, videos.subtitle_relpath) END,
+                    thumbnail_relpath=CASE WHEN ? THEN excluded.thumbnail_relpath ELSE COALESCE(excluded.thumbnail_relpath, videos.thumbnail_relpath) END,
                     raw_json=excluded.raw_json,
                     updated_at=excluded.updated_at
                 """,
@@ -672,6 +675,7 @@ class ArchiveDB:
                     json.dumps(info, ensure_ascii=False),
                     now,
                     now,
+                    replace_artifacts, replace_artifacts, replace_artifacts, replace_artifacts, replace_artifacts,
                 ),
             )
             self._upsert_fts(
@@ -683,6 +687,11 @@ class ArchiveDB:
                 published_at=upload_date,
                 source_url=url,
             )
+            if replace_artifacts and not subtitle_text.strip():
+                self._conn.execute(
+                    "DELETE FROM search_fts WHERE target_id=? AND kind='subtitle' AND item_id=?",
+                    (target_id, video_id),
+                )
             if subtitle_text.strip():
                 self._upsert_fts(
                     target_id=target_id,
@@ -1190,220 +1199,29 @@ def index_video_info_file(
     db: ArchiveDB, target: ResolvedTarget, info_file: Path, *, errors: list[str] | None = None,
     paths: dict[str, Path | str | None] | None = None,
 ) -> bool:
-    """Index a single `.info.json` and its sibling subtitle/media files into `ArchiveDB`."""
+    """Compatibility entry for legacy metadata; manifest callers use indexing directly."""
+    from .indexing import index_saved_item, legacy_video_item
+
+    # Preserve the existing error contract for invalid caller-supplied paths.
+    for value in (paths or {}).values():
+        _archive_path(value, target.download_dir)
     try:
-        info_file.resolve().relative_to(target.download_dir.resolve())
-        info = _read_rebuild_json(info_file)
-        if not isinstance(info, dict) or not (info.get("id") or info.get("display_id")):
-            raise ValueError("video metadata requires an id")
+        item = legacy_video_item(target, info_file, paths=paths)
     except Exception as exc:
         if errors is not None:
             errors.append(f"{info_file}: {exc}")
         return False
-
-    stem = info_file.name[: -len(".info.json")]
-    vdir = info_file.parent
-    sub_file = _find_best_subtitle(vdir, stem)
-    vid_file = _find_sibling_by_ext(vdir, stem, (".mp4", ".mkv", ".webm"))
-    thumb_file = _find_sibling_by_ext(vdir, stem, (".jpg", ".png", ".webp"))
-    if paths:
-        def override(keys: tuple[str, ...], fallback: Path | None) -> Path | None:
-            for key in keys:
-                if key in paths:
-                    return _archive_path(paths[key], target.download_dir)
-            return fallback
-
-        vid_file = override(("video", "media", "video_path", "media_path", "video_relpath"), vid_file)
-        sub_file = override(("subtitle", "subtitle_path", "subtitle_relpath"), sub_file)
-        thumb_file = override(("thumbnail", "thumbnail_path", "thumbnail_relpath"), thumb_file)
-    sub_text = extract_srt_plain_text(sub_file) if sub_file else ""
-
-    db.upsert_video(
-        target_id=target.id,
-        platform=target.platform.value,
-        info=info,
-        subtitle_text=sub_text,
-        video_relpath=_rel_posix(vid_file, target.download_dir),
-        info_json_relpath=_rel_posix(info_file, target.download_dir),
-        subtitle_relpath=_rel_posix(sub_file, target.download_dir),
-        thumbnail_relpath=_rel_posix(thumb_file, target.download_dir),
-    )
+    index_saved_item(db, target, item)
     return True
 
 
 def rebuild_target_from_disk(
     db: ArchiveDB, target: ResolvedTarget, *, errors: list[str] | None = None
 ) -> dict[str, int]:
-    """Scan a target's download directory and idempotently populate SQLite without network calls."""
-    if errors is None:
-        errors = []
-    counts = {
-        "profiles": 0,
-        "videos": 0,
-        "dynamics": 0,
-        "articles": 0,
-        "favorites": 0,
-        "comments": 0,
-    }
-    root = target.download_dir
-    if not root.exists():
-        return counts
+    """Index manifests and legacy files without network; errors allow partial import."""
+    from .indexing import rebuild_saved_items
 
-    up_uid = extract_bilibili_uid(target.source) if target.platform == Platform.BILIBILI else None
-
-    # 1. Historical and latest profiles share stable snapshot identities.
-    profile_json = root / "profile" / "profile.json"
-    profile_files = sorted((root / "profile" / "snapshots").glob("*.json"))
-    if profile_json.exists():
-        profile_files.append(profile_json)
-    for profile_file in profile_files:
-        try:
-            pdata = _read_rebuild_json(profile_file)
-            if not isinstance(pdata, dict):
-                raise ValueError("profile metadata must be an object")
-            if "collections" not in pdata:
-                cols_path = root / "profile" / "collections.json"
-                pdata["collections"] = _read_rebuild_json(cols_path) if cols_path.exists() else []
-            _import_profile_payload(db, pdata, target.id, target.platform.value, up_uid, root)
-            if not pdata.get("history_only"):
-                counts["profiles"] += 1
-        except Exception as exc:
-            errors.append(f"{profile_file}: {exc}")
-
-    # 2. Videos (flat + grouped) + video comments
-    for info_file in sorted(root.rglob("*.info.json")):
-        vdir = info_file.parent
-        try:
-            if index_video_info_file(db, target, info_file, errors=errors):
-                counts["videos"] += 1
-        except Exception as exc:
-            errors.append(f"{info_file}: {exc}")
-        stem = info_file.name[: -len(".info.json")]
-        cmt_file = vdir / f"{stem}.comments.json"
-        if cmt_file.exists():
-            try:
-                info = _read_rebuild_json(info_file)
-                bundle = _read_rebuild_json(cmt_file)
-                bvid = str(info.get("id") or "")
-                oid = str(bundle.get("oid") or info.get("aid") or bv_to_av(bvid) or bvid)
-                counts["comments"] += db.upsert_comments(
-                    target_id=target.id,
-                    carrier_kind="video",
-                    oid=oid,
-                    rtype=int(bundle.get("type") or 1),
-                    carrier_title=str(info.get("title") or bvid),
-                    source_url=str(info.get("webpage_url") or f"https://www.bilibili.com/video/{bvid}"),
-                    bundle=bundle,
-                    up_uid=up_uid,
-                )
-            except Exception as exc:
-                errors.append(f"{cmt_file}: {exc}")
-
-
-    # 3. Dynamics + dynamic comments
-    dyn_root = root / "dynamics"
-    if dyn_root.is_dir():
-        for dyn_file in sorted(dyn_root.glob("*/dynamic.json")):
-            try:
-                item = _read_rebuild_json(dyn_file)
-                if not item.get("id_str"):
-                    raise ValueError("dynamic metadata requires id_str")
-                md_file = dyn_file.with_name("dynamic.md")
-                md_text = md_file.read_text(encoding="utf-8", errors="ignore") if md_file.exists() else ""
-                img_dir = dyn_file.parent / "images"
-                imgs = (
-                    [_rel_posix(p, root) or "" for p in sorted(img_dir.iterdir()) if p.is_file()]
-                    if img_dir.is_dir()
-                    else []
-                )
-                db.upsert_dynamic(
-                    target_id=target.id,
-                    item=item,
-                    markdown_content=md_text,
-                    images_relpaths=[p for p in imgs if p],
-                    folder_relpath=_rel_posix(dyn_file.parent, root),
-                )
-                counts["dynamics"] += 1
-
-                cmt_file = dyn_file.with_name("comments.json")
-                if cmt_file.exists():
-                    bundle = _read_rebuild_json(cmt_file)
-                    dyn_id = str(item.get("id_str") or "")
-                    basic = item.get("basic") or {}
-                    oid = str(bundle.get("oid") or basic.get("comment_id_str") or dyn_id)
-                    rtype = int(bundle.get("type") or basic.get("comment_type") or 17)
-                    counts["comments"] += db.upsert_comments(
-                        target_id=target.id,
-                        carrier_kind="dynamic",
-                        oid=oid,
-                        rtype=rtype,
-                        carrier_title=f"动态 {dyn_id}",
-                        source_url=f"https://t.bilibili.com/{dyn_id}",
-                        bundle=bundle,
-                        up_uid=up_uid,
-                    )
-            except Exception as exc:
-                errors.append(f"{dyn_file}: {exc}")
-
-    # 4. Articles + article comments
-    art_root = root / "articles"
-    if art_root.is_dir():
-        for art_file in sorted(art_root.glob("*/article.json")):
-            try:
-                payload = _read_rebuild_json(art_file)
-                if not (payload.get("cv_id") or (payload.get("meta") or payload).get("id")):
-                    raise ValueError("article metadata requires cv_id or id")
-                md_file = art_file.with_name("article.md")
-                md_text = md_file.read_text(encoding="utf-8", errors="ignore") if md_file.exists() else ""
-                img_dir = art_file.parent / "images"
-                imgs = (
-                    [_rel_posix(p, root) or "" for p in sorted(img_dir.iterdir()) if p.is_file()]
-                    if img_dir.is_dir()
-                    else []
-                )
-                db.upsert_article(
-                    target_id=target.id,
-                    payload=payload,
-                    markdown_content=md_text,
-                    images_relpaths=[p for p in imgs if p],
-                    folder_relpath=_rel_posix(art_file.parent, root),
-                )
-                counts["articles"] += 1
-
-                cmt_file = art_file.with_name("comments.json")
-                if cmt_file.exists():
-                    bundle = _read_rebuild_json(cmt_file)
-                    cv_id = str(payload.get("cv_id") or "")
-                    title = str((payload.get("meta") or {}).get("title") or f"专栏 cv{cv_id}")
-                    counts["comments"] += db.upsert_comments(
-                        target_id=target.id,
-                        carrier_kind="article",
-                        oid=str(bundle.get("oid") or cv_id),
-                        rtype=int(bundle.get("type") or 12),
-                        carrier_title=title,
-                        source_url=f"https://www.bilibili.com/read/cv{cv_id}",
-                        bundle=bundle,
-                        up_uid=up_uid,
-                    )
-            except Exception as exc:
-                errors.append(f"{art_file}: {exc}")
-
-    # 5. Favorites
-    fav_root = root / "favorites"
-    if fav_root.is_dir():
-        for fav_file in sorted(fav_root.glob("fav_*.json")):
-            try:
-                fdata = _read_rebuild_json(fav_file)
-                folder = fdata.get("folder") or {}
-                if not folder.get("id"):
-                    raise ValueError("favorite metadata requires folder.id")
-                medias = fdata.get("medias") or []
-                db.upsert_favorite_folder(target_id=target.id, folder=folder, medias=medias)
-                counts["favorites"] += 1
-            except Exception as exc:
-                errors.append(f"{fav_file}: {exc}")
-
-    return counts
+    return rebuild_saved_items(db, target, errors=errors if errors is not None else [])
 
 
 def _archive_path(value: Path | str | None, root: Path) -> Path | None:
@@ -1417,7 +1235,7 @@ def _archive_path(value: Path | str | None, root: Path) -> Path | None:
 
 def _import_profile_payload(
     db: ArchiveDB, payload: dict[str, Any], target_id: str, platform: str,
-    up_uid: int | None = None, root: Path | None = None,
+    up_uid: int | None = None, root: Path | None = None, *, replace_artifacts: bool = False,
 ) -> None:
     if payload.get("history_only"):
         snapshot = payload["snapshot"]
@@ -1444,7 +1262,8 @@ def _import_profile_payload(
         target_id=target_id, platform=platform, uid=payload.get("uid") or up_uid or "",
         user_info=payload.get("user_info") or {}, relation_stat=payload.get("relation_stat"),
         upstat=payload.get("upstat"), collections=payload.get("collections") or [],
-        fetched_at=payload.get("fetched_at") or "unknown", snapshot_id=payload.get("snapshot_id"), **assets,
+        fetched_at=payload.get("fetched_at") or "unknown", snapshot_id=payload.get("snapshot_id"),
+        replace_artifacts=replace_artifacts, **assets,
     )
 
 

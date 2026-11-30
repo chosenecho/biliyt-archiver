@@ -457,7 +457,7 @@ def test_index_failure_is_persisted_without_losing_download(tmp_path: Path, monk
     info.write_text(json.dumps({"id": "abc123", "title": "custom"}), encoding="utf-8")
     messages = []
     engine = SyncEngine(StateStore(target.state_dir), on_event=lambda event, payload: messages.append(event))
-    monkeypatch.setattr("biliyt.db.index_video_info_file", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("disk failure")))
+    monkeypatch.setattr("biliyt.indexing.index_saved_item", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("disk failure")))
     engine._index_downloaded_video(target, "abc123")
     manifest = ArtifactStore(target.download_dir, target.id).load("video", "abc123")
     assert manifest.index_status == "failed"
@@ -551,3 +551,143 @@ def test_independent_stores_can_commit_same_item_concurrently(tmp_path: Path) ->
     assert manifest.index_status == "complete"
     assert manifest.context["title"].isdigit()
     assert not list((tmp_path / "archive").rglob("*.tmp"))
+
+
+def test_sync_quota_commits_completed_result_atomically(tmp_path, monkeypatch):
+    import threading
+    from types import SimpleNamespace
+
+    cfg = AppConfig.model_validate({
+        "rate_limit": {"concurrency": 2, "sleep_interval": 0, "max_sleep_interval": 0},
+        "targets": [{"id": "quota", "source": "@demo"}],
+    })
+    target = resolve_target(cfg, cfg.targets[0], tmp_path)
+    rendezvous = threading.Barrier(2)
+    other_done = threading.Event()
+    local = threading.local()
+    guard = threading.Lock()
+    paused = False
+    completed = []
+    feed = [{"id": str(i), "url": f"https://example.test/{i}"} for i in range(3)]
+
+    class YDL(_FakeYDL):
+        def download(self, urls):
+            if urls[0].endswith(("/0", "/1")):
+                rendezvous.wait(timeout=5)
+            result = super().download(urls)
+            completed.append(urls[0])
+            local.finished = True
+            return result
+
+    def event(name, payload):
+        if name == "item_done":
+            other_done.set()
+
+    engine = SyncEngine(StateStore(target.state_dir),
+                        ydl_factory=lambda opts: YDL(opts, feed, set()),
+                        sleeper=lambda _: None, on_event=event)
+
+    class ControlledLock:
+        def __init__(self):
+            self.lock = threading.Lock()
+
+        def __enter__(self):
+            self.lock.acquire()
+
+        def __exit__(self, *args):
+            nonlocal paused
+            pause = False
+            with guard:
+                if getattr(local, "finished", False) and not paused:
+                    paused = True
+                    pause = True
+            self.lock.release()
+            if pause:
+                assert other_done.wait(timeout=5), "second worker did not commit"
+
+    monkeypatch.setattr("biliyt.downloader.threading", SimpleNamespace(Lock=ControlledLock))
+    summary = engine.sync_target(target, full=True, limit_override=2)
+    assert summary.downloaded == 2
+    assert len(completed) == 2
+
+
+@pytest.mark.parametrize("reason, code", [("auth", -101), ("risk_control", -352)])
+def test_public_video_retry_returns_typed_circuit_reason(tmp_path, reason, code):
+    from biliyt.bilibili.client import BilibiliAuthError, BilibiliRiskControlError
+
+    error_type = BilibiliAuthError if reason == "auth" else BilibiliRiskControlError
+
+    cfg = AppConfig.model_validate({"targets": [{"id": "retry", "source": "946974"}]})
+    target = resolve_target(cfg, cfg.targets[0], tmp_path)
+
+    class YDL(_FakeYDL):
+        def download(self, urls):
+            raise error_type("expired", code=code)
+
+    engine = SyncEngine(StateStore(target.state_dir), ydl_factory=lambda opts: YDL(opts, [], set()))
+    result = engine.retry_video(target, "https://example.test/one", "one", "One")
+    assert result.outcome == "failed"
+    assert result.detail == "expired"
+    assert result.circuit_reason == reason
+    assert list(engine.state.archives_dir.glob(".tmp_*.txt")) == []
+
+
+def test_sync_propagates_programming_errors_from_video_adapter(tmp_path):
+    cfg = AppConfig.model_validate({
+        "rate_limit": {"concurrency": 2, "sleep_interval": 0, "max_sleep_interval": 0},
+        "targets": [{"id": "programming", "source": "@demo"}],
+    })
+    target = resolve_target(cfg, cfg.targets[0], tmp_path)
+    feed = [{"id": str(i), "url": f"https://example.test/{i}"} for i in range(2)]
+
+    class YDL(_FakeYDL):
+        def download(self, urls):
+            raise ValueError("adapter contract broken")
+
+    engine = SyncEngine(StateStore(target.state_dir),
+                        ydl_factory=lambda opts: YDL(opts, feed, set()), sleeper=lambda _: None)
+    with pytest.raises(ValueError, match="adapter contract broken"):
+        engine.sync_target(target, full=True, limit_override=1)
+    assert engine.state.load_failed() == []
+    assert list(engine.state.archives_dir.glob(".tmp_*.txt")) == []
+
+
+@pytest.mark.parametrize("limit, expected_saved, expected_calls", [(1, 1, 3), (2, 2, 4), (None, 3, 5), (10, 3, 5)])
+def test_sync_quota_replenishes_failed_and_filtered_candidates(tmp_path, limit, expected_saved, expected_calls):
+    cfg = AppConfig.model_validate({
+        "rate_limit": {"concurrency": 2, "sleep_interval": 0, "max_sleep_interval": 0},
+        "targets": [{"id": "mixed", "source": "@demo"}],
+    })
+    target = resolve_target(cfg, cfg.targets[0], tmp_path)
+    feed = [{"id": str(i), "url": f"https://example.test/{i}"} for i in range(5)]
+    calls = []
+
+    class YDL(_FakeYDL):
+        def download(self, urls):
+            calls.append(urls[0])
+            if urls[0].endswith("/0"):
+                raise yt_dlp.utils.DownloadError("network error")
+            if urls[0].endswith("/1"):
+                return 0
+            return super().download(urls)
+
+    engine = SyncEngine(StateStore(target.state_dir),
+                        ydl_factory=lambda opts: YDL(opts, feed, set()), sleeper=lambda _: None)
+    summary = engine.sync_target(target, full=True, limit_override=limit)
+    assert summary.downloaded == expected_saved
+    assert summary.failed == 1
+    assert summary.filtered_out == 1
+    assert len(calls) == expected_calls
+    assert len(set(calls)) == len(calls)
+
+
+def test_public_video_retry_success_preserves_archive(tmp_path):
+    cfg = AppConfig.model_validate({"targets": [{"id": "retry", "source": "@demo"}]})
+    target = resolve_target(cfg, cfg.targets[0], tmp_path)
+    state = StateStore(target.state_dir)
+    engine = SyncEngine(state, ydl_factory=lambda opts: _FakeYDL(opts, [], set()))
+    result = engine.retry_video(target, "https://example.test/one", "one", "One")
+    assert result.outcome == "downloaded"
+    assert result.detail == "ok"
+    assert result.circuit_reason is None
+    assert state.read_archive_video_ids(target.id) == {"one"}
