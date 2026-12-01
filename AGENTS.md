@@ -6,37 +6,21 @@ Coding-agent context for `biliyt` (`chosenecho/biliyt-archiver`), a Python 3.11+
 
 - Install dependencies: `uv sync`
 - Run full test suite (offline): `uv run pytest -v`
-- Run a single test file: `uv run pytest tests/test_config.py -v`
-- Lint: `uvx ruff check src tests` (config lives in `pyproject.toml`)
+- Lint: `uvx ruff check src tests`
 - Build wheel & sdist: `uv build`
-- Run CLI locally: `uv run biliyt --help` (or `biliyt --help` when installed globally via `uv tool install`)
+- Run CLI locally: `uv run biliyt --help`
 
-**Windows venv quirk**: On some Windows setups `.venv\Scripts\python.exe` fails to load `_ssl`/`_ctypes` DLLs. When that happens, run tests and CLI using system Python with site-packages on `PYTHONPATH`:
+**Windows venv quirk**: If `.venv\Scripts\python.exe` fails to load `_ssl`/`_ctypes` DLLs, run tests/CLI with system Python matching `.venv`'s Python version (see `.venv\pyvenv.cfg`):
 
 ```powershell
 $env:PYTHONPATH = "$PWD\.venv\Lib\site-packages;$PWD\src"
 python -m pytest -v
 ```
 
-## Invariants & Conventions
+## Architecture & Invariants
 
-- **Three-layer config merge**: `resolve_target()` in `src/biliyt/config.py` layers `global -> platform -> target` using `model_fields_set`. Preserve unset-field inheritance when adding options; never overwrite inherited values with defaults.
-- **Thread-safe state**: `downloader.py` runs concurrent video workers (`rate_limit.concurrency` 1–8). Any new `StateStore` write path must hold the internal lock in `src/biliyt/state.py`.
-- **Hybrid storage boundary**: Store media binaries, `.md`, `.srt`, and raw `.json` under `downloads/`. Store structured metadata and FTS5 indexes in `state/biliyt.db` using POSIX paths relative to `download_dir` so archives stay portable and `biliyt db rebuild` remains lossless.
-- **Schema migrations**: Never mutate existing SQLite tables in-place without adding an idempotent migration version in `schema_migrations` (`src/biliyt/db.py`).
-- **Packaged config template**: `pyproject.toml` force-includes root `config.example.yaml` into the wheel as `biliyt/config.example.yaml` so `biliyt init` works outside a git checkout. Keep `config.example.yaml` valid YAML that passes `load_config()`.
-- **Offline tests only**: Keep every test in `tests/` 100% offline with mocks/stubs and `tmp_path`. Add or update tests alongside any behavior change.
-
-## Security Boundaries
-
-- Keep runtime/secret files untracked: `config.yaml`, `cookies/`, `state/`, `downloads/`, `*.cookies.txt`, `cookies.txt`.
-- Never log, echo into reports, or commit real cookies (`SESSDATA`, `bili_jct`, `DedeUserID`, `buvid3`) or proxy credentials.
-- Never hardcode machine-specific absolute paths in code, docs, or tests.
-
-## Pull Request Gate
-
-Run before finishing any change:
-1. `uv run pytest -v` (all tests green)
-2. `uvx ruff check src tests` (zero warnings)
-3. Verify `config.example.yaml` and `docs/configuration.md` match any schema changes.
-4. Use Conventional Commits (`feat:`, `fix:`, `refactor:`, `docs:`, `test:`, `chore:`).
+- **Storage boundary**: `downloads/` is the canonical source of truth (media, `.info.json`, `.srt`, `.md`, `.json`, images). `state/archives/` and `state/failed.jsonl` track incremental sync and retries. `state/biliyt.db` is a disposable, rebuildable SQLite FTS5 search index using paths relative to `download_dir` (`biliyt db rebuild --reset`).
+- **Keep code & tests pragmatic**: Do not add shadow manifest layers, OS syscall fault-injection tests, or speculative recovery frameworks. Keep tests offline (`tmp_path` + fakes/stubs) focused on real failure modes.
+- **Three-layer config merge**: `resolve_target()` in `src/biliyt/config.py` layers `global -> platform -> target` using `model_fields_set`. Preserve unset-field inheritance and keep `config.example.yaml` valid YAML.
+- **Thread-safe state**: `downloader.py` runs concurrent workers (`rate_limit.concurrency` 1–8). Any `StateStore` write path must hold `self._lock` in `src/biliyt/state.py`.
+- **Security**: Keep `config.yaml`, `cookies/`, `state/`, `downloads/`, `*.cookies.txt` untracked and never log real cookies or proxy credentials.

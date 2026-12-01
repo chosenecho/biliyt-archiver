@@ -11,8 +11,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from ..artifacts import Artifact, clean_error, public_url
-from ..atomic_io import atomic_write_bytes
 from .client import BilibiliAuthError, BilibiliRiskControlError, BilibiliWebClient
 
 _CN_TZ = timezone(timedelta(hours=8))
@@ -100,39 +98,28 @@ class ImageLocalizer:
         self._client = client
         self._enabled = enabled
         self._referer = referer
-        self.last_artifacts: list[Artifact] = []
 
     def localize(self, urls: list[str], dest_dir: Path, *, rel_prefix: str = "images") -> dict[str, str]:
         mapping: dict[str, str] = {}
-        self.last_artifacts = []
+        if not self._enabled:
+            return mapping
+        dest_dir.mkdir(parents=True, exist_ok=True)
         unique_urls = list(dict.fromkeys(normalize_url(u) for u in urls if normalize_url(u)))
         for idx, url in enumerate(unique_urls, start=1):
             digest = hashlib.sha1(url.encode("utf-8")).hexdigest()[:10]
-            filename = f"{idx:02d}_{digest}{_guess_image_ext(url)}"
-            artifact = Artifact("image", "pending", f"{rel_prefix}/{filename}", public_url(url))
-            self.last_artifacts.append(artifact)
-            if not self._enabled:
-                artifact.status = "disabled"
-                continue
             existing = sorted(p for p in dest_dir.glob(f"*_{digest}.*") if p.is_file() and p.suffix != ".tmp")
             if existing:
-                artifact.path = f"{rel_prefix}/{existing[0].name}"
-                artifact.status = "complete"
-                mapping[url] = artifact.path
+                mapping[url] = f"{rel_prefix}/{existing[0].name}"
                 continue
             try:
                 data, ctype = self._client.download_binary(url, referer=self._referer)
                 filename = f"{idx:02d}_{digest}{_guess_image_ext(url, ctype)}"
-                artifact.path = f"{rel_prefix}/{filename}"
-                atomic_write_bytes(dest_dir / filename, data)
+                (dest_dir / filename).write_bytes(data)
             except (BilibiliRiskControlError, BilibiliAuthError):
                 raise
-            except Exception as exc:
-                artifact.status = "failed"
-                artifact.error = clean_error(exc)
+            except Exception:
                 continue
-            artifact.status = "complete"
-            mapping[url] = artifact.path
+            mapping[url] = f"{rel_prefix}/{filename}"
         return mapping
 
 

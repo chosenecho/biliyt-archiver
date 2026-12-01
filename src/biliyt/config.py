@@ -139,7 +139,6 @@ class BilibiliArchiveConfig(_ConfigModel):
     dynamics: bool = False
     articles: bool = False
     favorites: bool = False
-    audio: bool = False
     dynamics_limit: int | None = Field(default=50, ge=1)
     articles_limit: int | None = Field(default=50, ge=1)
     download_images: bool = True

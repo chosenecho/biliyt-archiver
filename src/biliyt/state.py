@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
 import threading
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
@@ -13,8 +14,22 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from .artifacts import clean_error, public_url
-from .atomic_io import atomic_write_json, atomic_write_text
+
+def _write_text_atomic(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _write_json_atomic(path: Path, payload: object) -> None:
+    _write_text_atomic(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
 
 class SyncLockError(RuntimeError):
@@ -53,18 +68,6 @@ class TargetRunSummary:
     dry_run: bool = False
     errors: list[str] = field(default_factory=list)
     module_stats: dict[str, dict[str, int]] = field(default_factory=dict)
-    # These counts can overlap: an item may be partial and awaiting indexing.
-    partial: int = 0
-    index_failed: int = 0
-    pending_repair: int = 0
-    warnings: list[str] = field(default_factory=list)
-    repair_completed: int = 0
-    repair_failed: int = 0
-    repair_skipped: int = 0
-    repair_item_count: int = 0
-    repair_unresolved_count: int = 0
-    repair_unresolved: list[dict[str, object]] = field(default_factory=list)
-    repair_backlog_count: int = 0
 
 
 @dataclass
@@ -232,7 +235,7 @@ class StateStore:
                 existing[key] = clean_meta
                 path = self.namespace_archive_path(target_id, namespace)
                 lines = [f"{k} {v}".strip() if v else k for k, v in existing.items()]
-                atomic_write_text(path, "\n".join(lines) + ("\n" if lines else ""))
+                _write_text_atomic(path, "\n".join(lines) + ("\n" if lines else ""))
                 return
 
             path = self.namespace_archive_path(target_id, namespace)
@@ -255,8 +258,6 @@ class StateStore:
                 try:
                     data = json.loads(line)
                     rec = FailedRecord(**data)
-                    rec.url = public_url(rec.url)
-                    rec.error = clean_error(rec.error)
                 except Exception:
                     continue
                 if target_id is None or rec.target_id == target_id:
@@ -267,7 +268,7 @@ class StateStore:
         with self._lock:
             self.ensure_dirs()
             content = "\n".join(json.dumps(asdict(r), ensure_ascii=False) for r in records)
-            atomic_write_text(self.failed_file, f"{content}\n" if content else "")
+            _write_text_atomic(self.failed_file, f"{content}\n" if content else "")
 
     def record_failure(
         self,
@@ -282,8 +283,6 @@ class StateStore:
         extra: dict[str, object] | None = None,
     ) -> FailedRecord:
         with self._lock:
-            url = public_url(url)
-            error = clean_error(error)
             all_records = self.load_failed()
             key = (target_id, item_type, url)
             updated: FailedRecord | None = None
@@ -336,7 +335,6 @@ class StateStore:
         item_type: str | None = None,
     ) -> None:
         with self._lock:
-            url = public_url(url)
             all_records = self.load_failed()
             remaining = [
                 r
@@ -353,18 +351,10 @@ class StateStore:
     def save_report(self, report: RunReport) -> Path:
         with self._lock:
             self.ensure_dirs()
-            # A report may be saved again after indexing adds warnings. Its path
-            # must remain stable even when the second write crosses a clock second.
             report_path = self.reports_dir / f"run_{report.run_id}.json"
             payload = asdict(report)
-            payload["warnings"] = [clean_error(message) for message in report.warnings]
-            for target in payload["targets"]:
-                target["errors"] = [clean_error(message) for message in target["errors"]]
-                target["warnings"] = [clean_error(message) for message in target["warnings"]]
-            # Commit history first; a failed latest-pointer write leaves history
-            # available for recovery. The two replacements are not a transaction.
-            atomic_write_json(report_path, payload)
-            atomic_write_json(self.last_run_file, payload)
+            _write_json_atomic(report_path, payload)
+            _write_json_atomic(self.last_run_file, payload)
             return report_path
 
     def load_last_report(self) -> dict | None:

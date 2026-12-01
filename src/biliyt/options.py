@@ -233,25 +233,6 @@ def build_probe_opts(
     return opts
 
 
-def build_attachment_opts(target: ResolvedTarget, *, subtitles: bool = False) -> dict[str, Any]:
-    """Standalone attachments share transport/auth, without media download policies."""
-    opts: dict[str, Any] = {
-        "skip_download": True, "writeinfojson": False, "writethumbnail": False,
-        "writesubtitles": subtitles, "writeautomaticsub": subtitles, "noplaylist": True,
-        "windowsfilenames": True, "nooverwrites": True, "ignoreerrors": False,
-        "quiet": True, "no_warnings": False, "postprocessors": [],
-    }
-    if subtitles:
-        opts["subtitleslangs"] = list(target.media.subtitle_langs)
-        if target.media.subtitle_format != "original":
-            opts["postprocessors"] = [{"key": "FFmpegSubtitlesConvertor",
-                                       "format": target.media.subtitle_format, "when": "before_dl"}]
-        if target.rate_limit.sleep_requests > 0:
-            opts["sleep_interval_subtitles"] = target.rate_limit.sleep_requests
-    _apply_common_network_and_auth(opts, target)
-    return opts
-
-
 def build_download_opts(
     target: ResolvedTarget,
     *,

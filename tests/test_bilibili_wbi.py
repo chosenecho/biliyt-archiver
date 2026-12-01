@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from biliyt.bilibili.archiver import bv_to_av
+from biliyt.bilibili.identifiers import bv_to_av
 from biliyt.bilibili.wbi import extract_wbi_keys, get_mixin_key, sign_wbi_params
 from biliyt.platform import extract_bilibili_uid
 

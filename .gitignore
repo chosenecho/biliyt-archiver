@@ -16,3 +16,5 @@ state/
 logs/
 *.cookies.txt
 cookies.txt
+.archify/
+pytest-of-*/
