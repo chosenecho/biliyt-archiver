@@ -10,24 +10,6 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-22C55E)](LICENSE)
 [![Status: v0.1.0 Beta](https://img.shields.io/badge/status-v0.1.0%20beta-F59E0B)](CHANGELOG.md)
 
-## 为什么用 biliyt，而不是直接写 yt-dlp 脚本？
-
-`biliyt` 站在 `yt-dlp` 的肩膀上，但解决的是**多目标长期增量追更**与 **B 站非视频内容全量归档** 问题：
-
-| 对比维度 | 原生 `yt-dlp` CLI / 批处理脚本 | `biliyt` |
-| :--- | :--- | :--- |
-| 多目标差异化配置 | 每个频道一套参数或 shell 脚本，难维护 | 单份 `config.yaml`，支持 **全局 → 平台 → 单目标** 三层局部覆盖（含 B 站直连 + YouTube 独立代理） |
-| 增量更新与风控节流 | 直接拉全量列表，容易反复触发限流 | 两阶段同步：先轻量探查并过滤已归档/不达标条目，再按限速与并发上限逐条下载 |
-| B 站非视频内容 | 仅覆盖投稿视频 | 补充 **主页档案与合集、动态（含转发与原图本地化）、专栏（旧 `cv` + 新版 Opus）、公开收藏夹清单、精选评论（置顶 + UP 主回复 + 热门前 N）**，Markdown + JSON 双存 |
-| 本地检索与元数据管理 | 散落的 `.info.json` 与 `.srt` 文件 | 同步写入本地 `state/biliyt.db`（WAL + FTS5 trigram），支持 `biliyt search` 跨视频/字幕/动态/专栏/评论检索，且可零网络从 `downloads/` 重建 |
-| 失败补漏与运维审计 | 报错后需手动找回漏下的链接 | 抓取失败进入 `state/failed.jsonl`；逐条产物清单记录附件缺项与索引状态，`biliyt repair` 预览补齐计划；同步报告保留运行历史 |
-
-**什么时候不该用 `biliyt`：**
-
-- 只需要临时下载单个视频或播放列表 → 直接运行 `yt-dlp` 更轻更快。
-- 需要带网页后台的 Docker 媒体服务器（`Pinchflat`、`Tube Archivist`），或面向 Plex/Jellyfin 媒体库自动刮削入库（`ytdl-sub`）→ 那些工具更贴合你的场景。
-- 期望免登录绕过 B 站大会员画质或抓取私密收藏夹 → 本工具严格依赖你自己的本地登录 Cookie，仅用于个人离线收藏与研究备份。
-
 ## 快速开始
 
 ### 前置依赖
@@ -51,7 +33,7 @@ biliyt check
 
 > [!NOTE]
 > - **从 Releases 离线安装**：也可从 [GitHub Releases](https://github.com/chosenecho/biliyt-archiver/releases) 下载 `.whl` 后运行 `uv tool install biliyt-*.whl`（或 `pipx install biliyt-*.whl`）。
-> - **源码开发模式**：克隆仓库后执行 `uv sync`，再用 `uv run biliyt <子命令>` 运行（详情见 [CONTRIBUTING.md](CONTRIBUTING.md)）。
+> - **源码开发模式**：克隆仓库后执行 `uv sync`，再用 `uv run biliyt <子命令>` 运行。
 
 ### 编辑配置并开始同步
 
@@ -96,26 +78,6 @@ biliyt sync
 
 # 4) 跨视频、字幕、动态、专栏与评论全文检索
 biliyt search "关键词" --kind subtitle,article
-```
-
-### 运行输出示例
-
-执行 `biliyt check` 时的终端输出（来自真实 CLI 检查）：
-
-```text
-                         biliyt v0.1.0 环境与配置体检
-┌────────────┬──────┬─────────────────────────────────────────────────────────┐
-│ 检查项     │ 状态 │ 详情                                                    │
-├────────────┼──────┼─────────────────────────────────────────────────────────┤
-│ Python     │ OK   │ 3.12.10                                                 │
-│ yt-dlp     │ OK   │ 2026.10.26                                              │
-│ yt-dlp-ejs │ OK   │ 已安装（YouTube 挑战脚本支持）                          │
-│ curl_cffi  │ OK   │ 已安装（支持浏览器 TLS 指纹模拟）                       │
-│ FFmpeg     │ OK   │ ffmpeg version 8.x                                      │
-│ FFprobe    │ OK   │ ffprobe version 8.x                                     │
-│ JS Runtime │ OK   │ Node.js: v24.x（自动注入 YouTube EJS）                  │
-│ 配置文件   │ OK   │ 校验通过：共 2 个目标（已启用 0 个）                    │
-└────────────┴──────┴─────────────────────────────────────────────────────────┘
 ```
 
 ## 命令速查
@@ -182,24 +144,14 @@ state/
 
 备份需同时保留 `downloads/`（包含隐藏的 `.biliyt/manifests/` 与 `profile/snapshots/`）和 `state/`（尤其 `reports/`、`archives/`、`failed.jsonl`），并保存配置。同步、修复与重建共用索引规则，有效产物清单优先提供稳定身份和真实附件路径，支持分目录或改名附件；没有清单的旧归档继续按历史目录规则发现文件。清单损坏、身份冲突或路径异常会报告错误，不静默回退。
 
-数据库重建从现存文件恢复内容索引与历史，不会重新生成归档文本或失败队列；旧目录只剩最新主页时，已丢失的历史也无法从该文件还原。增量重建遇错时此前成功条目可能已经提交，修正输入后可幂等重跑。全库替换前通过 SQLite backup 留存原库副本，导入或校验出错会保留原库，详见[备份与重建 SOP](docs/sqlite-storage-sop.md)。
+数据库重建从现存文件恢复内容索引与历史，不会重新生成归档文本或失败队列；旧目录只剩最新主页时，已丢失的历史也无法从该文件还原。增量重建遇错时此前成功条目可能已经提交，修正输入后可幂等重跑。全库替换前通过 SQLite backup 留存原库副本，导入或校验出错会保留原库，详见[备份与恢复说明](docs/troubleshooting.md)。
 
 ## 项目状态、开发与安全提醒
 
 - **当前状态**：`v0.1.0`（早期 Beta，个人持续维护）。测试保持全离线，GitHub Actions CI 覆盖 Ubuntu 与 Windows 下的 Python 3.11 / 3.12 / 3.13 及打包冒烟测试（macOS 基于标准 Python / `yt-dlp` 链路，暂未纳入 CI 实测）。
 - **平台兼容性说明**：B 站与 YouTube 的风控策略及前端接口会随时调整；遇到解析报错时优先升级 `yt-dlp`（参见 [故障排查指南](docs/troubleshooting.md)），遇到 B 站 `-352` / `-412` 风控时请降低频率并等待冷却。
 - **凭据安全红线**：`config.yaml`、`cookies/`、`state/`、`downloads/` 已列入 `.gitignore`，提交 Issue、PR 或日志前请务必清除 `SESSDATA`、`bili_jct`、Cookie 文件内容与代理账密。安全漏洞请勿公开提交 Issue，请按 [SECURITY.md](SECURITY.md) 私密上报。
-- **本地开发与测试**：运行 `uv run pytest -v`（全部离线）与 `uvx ruff check src tests`；贡献流程见 [CONTRIBUTING.md](CONTRIBUTING.md)，AI 编程助手上下文见 [AGENTS.md](AGENTS.md)。
-
-## 延伸文档
-
-- [配置模板（`config.example.yaml`）](config.example.yaml) — 带完整中文注释的配置示例
-- [配置详解（`docs/configuration.md`）](docs/configuration.md) — 全字段说明、三层覆盖规则与常用场景模板
-- [常见问题与运维排查（`docs/troubleshooting.md`）](docs/troubleshooting.md) — B 站 412/-352、YouTube EJS、Windows Cookie 锁库与 `yt-dlp` 升级
-- [B 站全量内容归档 PDR（`docs/bilibili-full-archive-pdr.md`）](docs/bilibili-full-archive-pdr.md) — 接口策略、存储结构与风控熔断设计
-- [B 站全量内容归档 SOP（`docs/bilibili-full-archive-sop.md`）](docs/bilibili-full-archive-sop.md) — 首次全量建档、日常增量定时任务与应急处置
-- [SQLite 存储与全文检索 SOP（`docs/sqlite-storage-sop.md`）](docs/sqlite-storage-sop.md) — Schema 说明、SQL 速查与热备份/重建
-- [版本变更记录（`CHANGELOG.md`）](CHANGELOG.md) · [贡献指南（`CONTRIBUTING.md`）](CONTRIBUTING.md) · [安全政策（`SECURITY.md`）](SECURITY.md)
+- **本地开发与测试**：运行 `uv run pytest -v`（全部离线）与 `uvx ruff check src tests`；提交 PR 前运行 `uv build` 验证打包。维护约定见 [AGENTS.md](AGENTS.md)。
 
 ## 许可证
 

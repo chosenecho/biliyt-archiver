@@ -18,34 +18,6 @@ $env:PYTHONPATH = "$PWD\.venv\Lib\site-packages;$PWD\src"
 python -m pytest -v
 ```
 
-## Architecture Map
-
-```text
-src/biliyt/
-├── cli.py              # Typer + Rich entrypoint (init, check, probe, sync, status, search, db stats/rebuild)
-├── config.py           # Pydantic v2 schema + global -> platform -> target partial override merge
-├── platform.py         # Platform detection & URL normalization (UID / @handle / playlist / space)
-├── options.py          # yt-dlp option builder, EJS js_runtime auto-detection, pre/post filters
-├── downloader.py       # Two-phase SyncEngine (probe -> filter -> concurrent download + extended archive)
-├── state.py            # Thread-safe StateStore (archives/*.txt, failed.jsonl, run reports)
-├── db.py               # SQLite WAL + FTS5 trigram ArchiveDB & offline rebuild_target_from_disk()
-├── doctor.py           # Environment, proxy TCP, cookie & config health checks
-└── bilibili/
-    ├── wbi.py          # Bilibili WBI dynamic request signing
-    ├── client.py       # curl_cffi HTTP client, Netscape CookieJar, throttle, -352/-412 circuit breaker
-    ├── render.py       # Markdown + local image renderer (dynamics, cv/Opus articles, favorites, comments)
-    └── archiver.py     # Extended Bilibili module orchestration (profile, dynamics, articles, favorites, comments)
-```
-
-## Context Pointers
-
-Read the matching doc only when your task touches that branch:
-
-- Changing `config.py` fields or override rules → read `docs/configuration.md` and `config.example.yaml` and keep all three in sync.
-- Changing Bilibili extended archiving, WBI signing, or rate-limit circuit breaking → read `docs/bilibili-full-archive-pdr.md` and `docs/bilibili-full-archive-sop.md`.
-- Changing SQLite tables, FTS5 indexing, or `db rebuild` / `search` → read `docs/sqlite-storage-sop.md`.
-- Debugging yt-dlp / YouTube EJS / Bilibili 412 / Windows cookie issues → read `docs/troubleshooting.md`.
-
 ## Invariants & Conventions
 
 - **Three-layer config merge**: `resolve_target()` in `src/biliyt/config.py` layers `global -> platform -> target` using `model_fields_set`. Preserve unset-field inheritance when adding options; never overwrite inherited values with defaults.

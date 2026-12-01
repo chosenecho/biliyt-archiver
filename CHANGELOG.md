@@ -9,7 +9,7 @@
 - 每目标 `.biliyt/manifests/` 逐条产物清单，记录实际相对路径、附件完成状态与索引状态；`status` 和运行报告增加部分完成、待索引、待修复条目数，计数可重叠。
 - 主页历史追加保存到 `profile/snapshots/`；快照采用稳定 `snapshot_id`，运行报告包含 `run_id` 且文件名防同秒覆盖。
 - 数据库 v2 按版本迁移，为主页快照与运行记录增加稳定标识及唯一索引，离线导入相同历史保持幂等。
-- 开源治理与发布基建：`LICENSE`（MIT）、`CONTRIBUTING.md`、`SECURITY.md`、`CHANGELOG.md`、`AGENTS.md`、GitHub Issue/PR 模板、Dependabot 配置与 GitHub Actions CI/Release 工作流。
+- 开源治理与发布基建：`LICENSE`（MIT）、`SECURITY.md`、`CHANGELOG.md`、`AGENTS.md`、GitHub Issue/PR 模板、Dependabot 配置与 GitHub Actions CI/Release 工作流。
 - `biliyt init` 支持在打包安装（wheel / `uv tool`）场景下自动回退读取内置的 `config.example.yaml` 模板。
 - 新增静态 SVG 品牌标识 [docs/assets/biliyt-logo.svg](docs/assets/biliyt-logo.svg)。
 - 强化增量抓取能力：
@@ -24,7 +24,7 @@
 - `sync`、`repair --apply`、`db rebuild` 共用写锁，统一提示其他写入正在进行；锁冲突退出码为 `3`，部分处理失败为 `2`，配置或参数错误为 `1`。
 - 备份说明明确涵盖 `downloads/`（含隐藏产物清单与主页历史）和 `state/`（含报告、归档文本、失败队列）；重建恢复现存内容和运行历史，不承诺恢复旧归档中已经丢失的信息。
 - 本轮不新增必填配置或运行时依赖；旧归档 `unknown` 附件不自动批量联网补抓，字幕修复初版仅补独立字幕文件，不重封装已有视频。
-- 重写 `README.md` 信息架构，以跨平台全局 `biliyt` CLI（`uv tool install`）为首选入口，补充与原生 `yt-dlp` 的差异化对比、非目标边界、真实 CLI 输出示例与诚实的项目状态声明。
+- 重写 `README.md` 信息架构，以跨平台全局 `biliyt` CLI（`uv tool install`）为首选入口，集中说明安装、同步、修复和备份操作。
 - 在 `config.example.yaml` 与 `docs/configuration.md` 中补齐 `paths.temp_dir` 与 `rate_limit.concurrency` 配置文档。
 - 清理文档中的本机绝对路径引用，完善 `pyproject.toml` 发布元数据与 Ruff 规则。
 
