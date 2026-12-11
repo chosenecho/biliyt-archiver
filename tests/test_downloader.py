@@ -2,10 +2,13 @@
 
 import io
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
 import yt_dlp
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from typer.testing import CliRunner
 
 from biliyt.cli import _configure_utf8_stdio, app
@@ -212,7 +215,15 @@ def test_sync_concurrent_downloads(tmp_path: Path) -> None:
     assert (tmp_path / "tmp").is_dir()
 
 
-def test_sync_falls_back_without_subtitles_on_subtitle_429(tmp_path: Path) -> None:
+@settings(max_examples=6, deadline=None)
+@example(429, "zh-Hans")
+@given(st.sampled_from([403, 404, 429, 500]), st.sampled_from(["zh-Hans", "en", "fr"]))
+def test_sync_falls_back_without_subtitles_on_subtitle_429(code, language):
+    with TemporaryDirectory() as tmp:
+        _subtitle_failure(Path(tmp), code, language)
+
+
+def _subtitle_failure(tmp_path: Path, code: int, language: str) -> None:
     cfg = AppConfig.model_validate(
         {
             "media": {"embed_subtitles": True},
@@ -233,7 +244,7 @@ def test_sync_falls_back_without_subtitles_on_subtitle_429(tmp_path: Path) -> No
             seen_opts.append(dict(self.opts))
             if self.opts.get("writesubtitles"):
                 raise yt_dlp.utils.DownloadError(
-                    "ERROR: Unable to download video subtitles for 'zh-Hans': HTTP Error 429: Too Many Requests"
+                    f"ERROR: Unable to download video subtitles for '{language}': HTTP Error {code}: Too Many Requests"
                 )
             return super().download(urls)
 
@@ -255,7 +266,7 @@ def test_sync_falls_back_without_subtitles_on_subtitle_429(tmp_path: Path) -> No
         pp.get("key") not in {"FFmpegSubtitlesConvertor", "FFmpegEmbedSubtitle"}
         for pp in seen_opts[1].get("postprocessors", [])
     )
-    assert any("429" in warning for warning in warnings)
+    assert any(str(code) in warning for warning in warnings)
     assert state.load_failed("yt_sub429") == []
 
 
@@ -407,7 +418,15 @@ def test_concurrent_download_merges_archive_cleanly_and_sync_lock(tmp_path: Path
         assert state.lock_file.exists()
 
 
-def test_final_paths_index_custom_template_and_multipart(tmp_path: Path) -> None:
+@settings(max_examples=6, deadline=None)
+@example("part", 2)
+@given(st.sampled_from(["part", "中文 [标题]", "episode.1"]), st.integers(1, 4))
+def test_final_paths_index_custom_template_and_multipart(stem, parts):
+    with TemporaryDirectory() as tmp:
+        _moved_parts(Path(tmp), stem, parts)
+
+
+def _moved_parts(tmp_path: Path, stem: str, parts: int) -> None:
     import json
 
     from biliyt.db import ArchiveDB
@@ -429,11 +448,11 @@ def test_final_paths_index_custom_template_and_multipart(tmp_path: Path) -> None
             super().download(urls)
             final = target.download_dir / "videos"
             final.mkdir(parents=True, exist_ok=True)
-            for part in (1, 2):
+            for part in range(1, parts + 1):
                 item_id = f"BVdemo_p{part}"
-                media = final / f"part {part}.mkv"
-                metadata = final / f"part {part}.info.json"
-                sub = final / f"part {part}.zh-Hans.srt"
+                media = final / f"{stem} {part}.mkv"
+                metadata = final / f"{stem} {part}.info.json"
+                sub = final / f"{stem} {part}.zh-Hans.srt"
                 media.write_bytes(b"media")
                 metadata.write_text(json.dumps({"id": item_id, "title": f"Part {part}"}), encoding="utf-8")
                 sub.write_text("1\n00:00:01,000 --> 00:00:02,000\n测试字幕\n", encoding="utf-8")
@@ -449,5 +468,5 @@ def test_final_paths_index_custom_template_and_multipart(tmp_path: Path) -> None
     summary = engine.sync_target(target)
     assert summary.downloaded == 1
     with ArchiveDB(target.state_dir / "biliyt.db") as db:
-        assert db.stats()["counts"]["videos"] == 2
-        assert db.search("测试字幕")
+        assert db.stats()["counts"]["videos"] == parts
+        assert {hit.item_id for hit in db.search("测试字幕")} == {f"BVdemo_p{i}" for i in range(1, parts + 1)}
