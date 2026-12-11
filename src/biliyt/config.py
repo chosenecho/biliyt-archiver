@@ -8,7 +8,6 @@ from typing import Any, Literal, TypeVar
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from yt_dlp.utils import date_from_str
 
 from .platform import Platform, detect_platform, normalize_target_url
 
@@ -72,6 +71,8 @@ class FilterConfig(_ConfigModel):
     @classmethod
     def _validate_date(cls, value: str | None) -> str | None:
         if value is not None:
+            from yt_dlp.utils import date_from_str
+
             try:
                 date_from_str(value, strict=True)
             except (ValueError, OverflowError) as exc:
@@ -82,12 +83,11 @@ class FilterConfig(_ConfigModel):
     def _validate_duration_bounds(self) -> FilterConfig:
         if self.min_duration is not None and self.max_duration is not None and self.min_duration > self.max_duration:
             raise ValueError("min_duration 不能大于 max_duration")
-        if (
-            self.date_after is not None
-            and self.date_before is not None
-            and date_from_str(self.date_after, strict=True) > date_from_str(self.date_before, strict=True)
-        ):
-            raise ValueError("date_after 必须早于或等于 date_before")
+        if self.date_after is not None and self.date_before is not None:
+            from yt_dlp.utils import date_from_str
+
+            if date_from_str(self.date_after, strict=True) > date_from_str(self.date_before, strict=True):
+                raise ValueError("date_after 必须早于或等于 date_before")
         return self
 
 
