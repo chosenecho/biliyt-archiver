@@ -223,6 +223,26 @@ def test_quota(workers, limit, outcomes):
 
 
 @offline
+@given(small, st.booleans())
+def test_video_outcome_preserves_comment_retry(i, skip):
+    with TemporaryDirectory() as tmp:
+        t = _make_target(Path(tmp))
+        store = StateStore(t.state_dir)
+        url = f"https://www.bilibili.com/video/BV{i}"
+        for kind in ("video", "comment"):
+            store.record_failure(target_id=t.id, platform="bilibili", url=url, item_type=kind, error="offline")
+
+        class Video(_FakeYDL):
+            def download(self, urls):
+                return 0 if skip else super().download(urls)
+
+        engine = SyncEngine(store, ydl_factory=lambda opts: Video(opts, [{"id": f"BV{i}"}], set()))
+        result = engine.sync_target(t, only={"videos"})
+        assert result.downloaded + result.filtered_out == 1
+        assert [r.item_type for r in store.load_failed()] == ["comment"]
+
+
+@offline
 @given(st.integers(1, 3))
 def test_circuit_progress(n):
     class CutOff(_FakeBilibiliClient):

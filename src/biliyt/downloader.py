@@ -333,7 +333,7 @@ class SyncEngine:
 
         added_entries = archive.added and self.state.append_archive_entries(target.id, archive.added)
         if downloaded_flag or bool(added_entries):
-            self.state.remove_failure(target.id, url)
+            self.state.remove_failure(target.id, url, item_type="video")
             try:
                 self._index_downloaded_video(target, video_id, info_files=info_files)
             except Exception as exc:
@@ -345,7 +345,7 @@ class SyncEngine:
         if logger.errors:
             return failed("; ".join(logger.errors))
 
-        self.state.remove_failure(target.id, url)
+        self.state.remove_failure(target.id, url, item_type="video")
         return "filtered", "被过滤条件或日期区间跳过"
 
     def _index_downloaded_video(
