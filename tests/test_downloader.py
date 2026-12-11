@@ -9,7 +9,7 @@ import yt_dlp
 from typer.testing import CliRunner
 
 from biliyt.cli import _configure_utf8_stdio, app
-from biliyt.config import AppConfig, load_config, resolve_target
+from biliyt.config import AppConfig, resolve_target
 from biliyt.downloader import SyncEngine
 from biliyt.state import StateStore, SyncLockError
 
@@ -39,16 +39,39 @@ class _FakeYDL:
             raise yt_dlp.utils.DownloadError("simulated network error")
 
         archive = self.opts.get("download_archive")
-        if archive:
-            arch_path = Path(archive)
-            arch_path.parent.mkdir(parents=True, exist_ok=True)
+        if archive is not None:
             vid = url.rsplit("/", 1)[-1].replace("watch?v=", "")
-            with arch_path.open("a", encoding="utf-8") as fh:
-                fh.write(f"mock {vid}\n")
+            if isinstance(archive, set):
+                archive.add(f"mock {vid}")
+            else:  # The benchmark also runs against the file-based baseline.
+                with Path(archive).open("a", encoding="utf-8") as fh:
+                    fh.write(f"mock {vid}\n")
 
         for hook in self.opts.get("progress_hooks", []):
             hook({"status": "finished", "filename": "demo.mp4"})
         return 0
+
+
+def test_real_yt_dlp_archive_on_partial_failure(tmp_path: Path) -> None:
+    cfg = AppConfig(targets=[{"id": "b", "source": "42"}])
+    t = resolve_target(cfg, cfg.targets[0], tmp_path)
+    store = StateStore(t.state_dir)
+    store.append_archive_entries(t.id, ["bilibili BV1_p1"])
+
+    class LocalYDL(yt_dlp.YoutubeDL):
+        def download(self, urls):
+            assert self.in_download_archive({"id": "BV1_p1", "ie_key": "Bilibili"})
+            for part in (3, 2, 3):
+                self.record_download_archive({"id": f"BV1_p{part}", "ie_key": "Bilibili"})
+            raise yt_dlp.utils.DownloadError("later part failed")
+
+    engine = SyncEngine(store, ydl_factory=lambda opts: LocalYDL(
+        {"download_archive": opts["download_archive"], "quiet": True}, auto_init=False,
+    ))
+    outcome, _ = engine._download_single(t, "demo", video_id="BV1")
+    assert outcome == "failed"
+    assert store.archive_path(t.id).read_text().splitlines() == ["bilibili BV1_p1", "bilibili BV1_p3", "bilibili BV1_p2"]
+    assert store.load_failed()[0].video_id == "BV1"
 
 
 def test_sync_and_retry_failed_flow(tmp_path: Path) -> None:
