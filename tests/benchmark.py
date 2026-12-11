@@ -25,6 +25,8 @@ ROOT = Path(__file__).resolve().parents[1]
 NOW = datetime(2026, 12, 12, tzinfo=timezone.utc)
 CASES = [
     "CprobeLarge-10000",
+    "CprobeLarge-25000",
+    "Elimit-1000",
     "A1",
     "A2",
     "D1",
@@ -147,7 +149,12 @@ def fixture(root, case, counts):
         module = op[1:]
         if module == "dynamics":
             state.namespace_archive_path(t.id, module).write_text("".join(f"{i}\n" for i in range(n)), encoding="utf-8")
-        if module == "comments":
+        if module == "limit":
+            module = "comments"
+            t.download_dir.mkdir(parents=True, exist_ok=True)
+            for i in range(1, n + 1):
+                metadata(t.download_dir / f"{i}.info.json", str(i), aid=i)
+        elif module == "comments":
             t.archive.comments.refresh_recent_days = 7
             t.download_dir.mkdir(parents=True, exist_ok=True)
             for aid, days in enumerate((1, 3, 30), 1):
@@ -163,7 +170,7 @@ def fixture(root, case, counts):
             )
 
         def extended():
-            stats = ext.sync_all(t, only={module})[module]
+            stats = ext.sync_all(t, only={module}, limit_override=1 if op == "Elimit" else None)[module]
             assert stats.saved and not stats.failed, stats
             counts["requests"] = len(client.method_calls)
             counts["images"] = client.download_binary.call_count

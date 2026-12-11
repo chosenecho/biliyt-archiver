@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1004,8 +1005,7 @@ class BilibiliArchiver:
             "top": enriched_top,
         }
 
-    def _discover_comment_carriers(self, target: ResolvedTarget) -> list[_CommentCarrier]:
-        carriers: list[_CommentCarrier] = []
+    def _discover_comment_carriers(self, target: ResolvedTarget) -> Iterator[_CommentCarrier]:
         enabled_targets = set(target.archive.comments.targets)
 
         if "videos" in enabled_targets:
@@ -1030,18 +1030,16 @@ class BilibiliArchiver:
                         or _parse_unix_datetime(info.get("release_timestamp"))
                         or _parse_upload_date(info.get("upload_date"))
                     )
-                    carriers.append(
-                        _CommentCarrier(
-                            kind="videos",
-                            oid=str(aid),
-                            rtype=1,
-                            title=str(info.get("title") or bvid),
-                            json_path=info_file.with_name(f"{stem}.comments.json"),
-                            md_path=info_file.with_name(f"{stem}.comments.md"),
-                            archive_key=f"video:{aid}",
-                            source_url=str(info.get("webpage_url") or f"https://www.bilibili.com/video/{bvid}"),
-                            published_at=pub_dt,
-                        )
+                    yield _CommentCarrier(
+                        kind="videos",
+                        oid=str(aid),
+                        rtype=1,
+                        title=str(info.get("title") or bvid),
+                        json_path=info_file.with_name(f"{stem}.comments.json"),
+                        md_path=info_file.with_name(f"{stem}.comments.md"),
+                        archive_key=f"video:{aid}",
+                        source_url=str(info.get("webpage_url") or f"https://www.bilibili.com/video/{bvid}"),
+                        published_at=pub_dt,
                     )
 
         if "articles" in enabled_targets:
@@ -1057,18 +1055,16 @@ class BilibiliArchiver:
                     if not cv_id:
                         continue
                     pub_dt = _parse_unix_datetime(meta.get("publish_time"))
-                    carriers.append(
-                        _CommentCarrier(
-                            kind="articles",
-                            oid=cv_id,
-                            rtype=12,
-                            title=str(meta.get("title") or f"专栏 cv{cv_id}"),
-                            json_path=art_file.with_name("comments.json"),
-                            md_path=art_file.with_name("comments.md"),
-                            archive_key=f"article:{cv_id}",
-                            source_url=f"https://www.bilibili.com/read/cv{cv_id}",
-                            published_at=pub_dt,
-                        )
+                    yield _CommentCarrier(
+                        kind="articles",
+                        oid=cv_id,
+                        rtype=12,
+                        title=str(meta.get("title") or f"专栏 cv{cv_id}"),
+                        json_path=art_file.with_name("comments.json"),
+                        md_path=art_file.with_name("comments.md"),
+                        archive_key=f"article:{cv_id}",
+                        source_url=f"https://www.bilibili.com/read/cv{cv_id}",
+                        published_at=pub_dt,
                     )
 
         if "dynamics" in enabled_targets:
@@ -1087,21 +1083,17 @@ class BilibiliArchiver:
                         continue
                     author_mod = (item.get("modules") or {}).get("module_author") or {}
                     pub_dt = _parse_unix_datetime(author_mod.get("pub_ts"))
-                    carriers.append(
-                        _CommentCarrier(
-                            kind="dynamics",
-                            oid=oid,
-                            rtype=rtype,
-                            title=f"动态 {dyn_id}",
-                            json_path=dyn_file.with_name("comments.json"),
-                            md_path=dyn_file.with_name("comments.md"),
-                            archive_key=f"dynamic:{rtype}:{oid}",
-                            source_url=f"https://t.bilibili.com/{dyn_id}",
-                            published_at=pub_dt,
-                        )
+                    yield _CommentCarrier(
+                        kind="dynamics",
+                        oid=oid,
+                        rtype=rtype,
+                        title=f"动态 {dyn_id}",
+                        json_path=dyn_file.with_name("comments.json"),
+                        md_path=dyn_file.with_name("comments.md"),
+                        archive_key=f"dynamic:{rtype}:{oid}",
+                        source_url=f"https://t.bilibili.com/{dyn_id}",
+                        published_at=pub_dt,
                     )
-
-        return carriers
 
     def _should_refresh_archived_comment(
         self,
@@ -1119,6 +1111,57 @@ class BilibiliArchiver:
         if last_fetched is not None and (now - last_fetched) < _COMMENT_REFRESH_MIN_INTERVAL:
             return False
         return True
+
+    def _save_comments(
+        self, target: ResolvedTarget, client: BilibiliWebClient, uid: int, carrier: _CommentCarrier,
+    ) -> str:
+        ccfg = target.archive.comments
+        bundle = self.fetch_curated_comments(
+            client,
+            oid=carrier.oid,
+            rtype=carrier.rtype,
+            up_uid=uid,
+            top_n=ccfg.top_n,
+            include_pinned=ccfg.include_pinned,
+            include_up_replies=ccfg.include_up_replies,
+            max_sub_replies_per_root=ccfg.max_sub_replies_per_root,
+        )
+        _write_json(carrier.json_path, bundle)
+        _write_text(
+            carrier.md_path,
+            render_comments_markdown(
+                title=carrier.title,
+                oid=carrier.oid,
+                rtype=carrier.rtype,
+                bundle=bundle,
+                up_uid=uid,
+            ),
+        )
+        kind = carrier.kind.removesuffix("s")
+        if kind not in {"video", "dynamic", "article"}:
+            kind = {1: "video", 12: "article"}.get(carrier.rtype, "dynamic")
+        self._try_index(
+            target,
+            "comment",
+            carrier.archive_key or f"{kind}:{carrier.rtype}:{carrier.oid}",
+            lambda db: db.upsert_comments(
+                target_id=target.id,
+                carrier_kind=kind,
+                oid=carrier.oid,
+                rtype=carrier.rtype,
+                carrier_title=carrier.title,
+                source_url=carrier.source_url,
+                bundle=bundle,
+                up_uid=uid,
+            ),
+        )
+        fetched_iso = _utc_now_iso()
+        if carrier.archive_key:
+            self.state.append_namespace_archive(
+                target.id, "comments", carrier.archive_key, meta=fetched_iso, update_meta=True,
+            )
+        self.state.remove_failure(target.id, carrier.source_url, item_type="comment")
+        return fetched_iso
 
     def sync_comments(
         self,
@@ -1145,8 +1188,9 @@ class BilibiliArchiver:
         now = _utc_now()
         pending_seen = 0
 
-        for carrier in carriers:
-            if effective_limit is not None and (pending_seen if dry_run else stats.saved) >= effective_limit:
+        while effective_limit is None or (pending_seen if dry_run else stats.saved) < effective_limit:
+            carrier = next(carriers, None)
+            if carrier is None:
                 break
             stats.discovered += 1
             if not refresh and carrier.archive_key in archived_meta:
@@ -1164,55 +1208,7 @@ class BilibiliArchiver:
                 continue
 
             try:
-                bundle = self.fetch_curated_comments(
-                    client,
-                    oid=carrier.oid,
-                    rtype=carrier.rtype,
-                    up_uid=uid,
-                    top_n=ccfg.top_n,
-                    include_pinned=ccfg.include_pinned,
-                    include_up_replies=ccfg.include_up_replies,
-                    max_sub_replies_per_root=ccfg.max_sub_replies_per_root,
-                )
-                _write_json(carrier.json_path, bundle)
-                _write_text(
-                    carrier.md_path,
-                    render_comments_markdown(
-                        title=carrier.title,
-                        oid=carrier.oid,
-                        rtype=carrier.rtype,
-                        bundle=bundle,
-                        up_uid=uid,
-                    ),
-                )
-                carrier_kind_singular = {"videos": "video", "dynamics": "dynamic", "articles": "article"}.get(
-                    carrier.kind, carrier.kind
-                )
-                self._try_index(
-                    target,
-                    "comment",
-                    carrier.archive_key,
-                    lambda db: db.upsert_comments(
-                        target_id=target.id,
-                        carrier_kind=carrier_kind_singular,
-                        oid=carrier.oid,
-                        rtype=carrier.rtype,
-                        carrier_title=carrier.title,
-                        source_url=carrier.source_url,
-                        bundle=bundle,
-                        up_uid=uid,
-                    ),
-                )
-                fetched_iso = _utc_now_iso()
-                self.state.append_namespace_archive(
-                    target.id,
-                    "comments",
-                    carrier.archive_key,
-                    meta=fetched_iso,
-                    update_meta=True,
-                )
-                archived_meta[carrier.archive_key] = fetched_iso
-                self.state.remove_failure(target.id, carrier.source_url, item_type="comment")
+                archived_meta[carrier.archive_key] = self._save_comments(target, client, uid, carrier)
                 stats.saved += 1
             except (BilibiliRiskControlError, BilibiliAuthError) as exc:
                 self._emit("ext_module_done", target=target, module="comments", stats=stats)
@@ -1363,63 +1359,14 @@ class BilibiliArchiver:
                     archive_key = str(extra.get("archive_key") or record.video_id or "")
                     if not oid:
                         return "failed", "失败记录缺少评论重试元数据"
-                    ccfg = target.archive.comments
-                    bundle = self.fetch_curated_comments(
-                        client,
-                        oid=oid,
-                        rtype=rtype,
-                        up_uid=uid,
-                        top_n=ccfg.top_n,
-                        include_pinned=ccfg.include_pinned,
-                        include_up_replies=ccfg.include_up_replies,
-                        max_sub_replies_per_root=ccfg.max_sub_replies_per_root,
+                    kind = str(extra.get("carrier_kind") or "")
+                    if not kind and ":" in archive_key:
+                        kind = archive_key.split(":", 1)[0]
+                    carrier = _CommentCarrier(
+                        kind=kind, oid=oid, rtype=rtype, title=title, json_path=json_path,
+                        md_path=md_path, archive_key=archive_key, source_url=record.url,
                     )
-                    _write_json(json_path, bundle)
-                    _write_text(
-                        md_path,
-                        render_comments_markdown(
-                            title=title,
-                            oid=oid,
-                            rtype=rtype,
-                            bundle=bundle,
-                            up_uid=uid,
-                        ),
-                    )
-                    raw_kind = str(extra.get("carrier_kind") or "")
-                    if not raw_kind and ":" in archive_key:
-                        raw_kind = archive_key.split(":", 1)[0]
-                    carrier_kind_singular = {
-                        "videos": "video",
-                        "video": "video",
-                        "dynamics": "dynamic",
-                        "dynamic": "dynamic",
-                        "articles": "article",
-                        "article": "article",
-                    }.get(raw_kind, "video" if rtype == 1 else ("article" if rtype == 12 else "dynamic"))
-                    self._try_index(
-                        target,
-                        "comment",
-                        archive_key or f"{carrier_kind_singular}:{rtype}:{oid}",
-                        lambda db: db.upsert_comments(
-                            target_id=target.id,
-                            carrier_kind=carrier_kind_singular,
-                            oid=oid,
-                            rtype=rtype,
-                            carrier_title=title,
-                            source_url=record.url,
-                            bundle=bundle,
-                            up_uid=uid,
-                        ),
-                    )
-                    if archive_key:
-                        self.state.append_namespace_archive(
-                            target.id,
-                            "comments",
-                            archive_key,
-                            meta=_utc_now_iso(),
-                            update_meta=True,
-                        )
-                    self.state.remove_failure(target.id, record.url, item_type="comment")
+                    self._save_comments(target, client, uid, carrier)
                     return "downloaded", ""
 
                 if record.item_type == "article":
