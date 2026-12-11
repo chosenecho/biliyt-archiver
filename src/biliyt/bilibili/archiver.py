@@ -433,87 +433,7 @@ class BilibiliArchiver:
         full: bool = False,
         dry_run: bool = False,
     ) -> ExtendedModuleStats:
-        stats = ExtendedModuleStats()
-        self._emit("ext_module_start", target=target, module="dynamics")
-        archived = self.state.read_namespace_archive(target.id, "dynamics")
-        scan_limit = None if full else target.archive.dynamics_limit
-        save_limit = limit_override
-
-        offset = ""
-        consecutive_archived = 0
-        pending_seen = 0
-        stop = False
-
-        while not stop:
-            try:
-                page = client.get_dynamics_page(uid, offset=offset)
-            except (BilibiliRiskControlError, BilibiliAuthError) as exc:
-                self._emit("ext_module_done", target=target, module="dynamics", stats=stats)
-                raise _ModuleInterrupted("dynamics", stats, exc) from exc
-            items = [it for it in (page.get("items") or []) if isinstance(it, dict)]
-            if not items:
-                break
-
-            for item in items:
-                dyn_id = str(item.get("id_str") or "")
-                if not dyn_id:
-                    continue
-                if scan_limit is not None and stats.discovered >= scan_limit:
-                    stop = True
-                    break
-                if save_limit is not None and (pending_seen if dry_run else stats.saved) >= save_limit:
-                    stop = True
-                    break
-
-                stats.discovered += 1
-                is_pinned = self._is_pinned_dynamic(item)
-
-                if dyn_id in archived:
-                    stats.already_archived += 1
-                    if not is_pinned:
-                        consecutive_archived += 1
-                    # Incremental early stop once we hit 2 consecutive non-pinned archived items
-                    if not full and consecutive_archived >= 2:
-                        stop = True
-                        break
-                    continue
-
-                consecutive_archived = 0
-                pending_seen += 1
-                if dry_run:
-                    continue
-
-                try:
-                    self._save_single_dynamic(target, client, item)
-                    self.state.append_namespace_archive(target.id, "dynamics", dyn_id)
-                    archived.add(dyn_id)
-                    self.state.remove_failure(target.id, f"https://t.bilibili.com/{dyn_id}", item_type="dynamic")
-                    stats.saved += 1
-                except (BilibiliRiskControlError, BilibiliAuthError) as exc:
-                    self._emit("ext_module_done", target=target, module="dynamics", stats=stats)
-                    raise _ModuleInterrupted("dynamics", stats, exc) from exc
-                except Exception as exc:
-                    stats.failed += 1
-                    stats.errors.append(f"dynamic {dyn_id}: {exc}")
-                    self.state.record_failure(
-                        target_id=target.id,
-                        platform=target.platform.value,
-                        url=f"https://t.bilibili.com/{dyn_id}",
-                        video_id=dyn_id,
-                        title=f"动态 {dyn_id}",
-                        error=str(exc),
-                        item_type="dynamic",
-                        extra={"dynamic_id": dyn_id},
-                    )
-
-            has_more = bool(page.get("has_more"))
-            next_offset = str(page.get("offset") or "")
-            if not has_more or not next_offset or next_offset == offset:
-                break
-            offset = next_offset
-
-        self._emit("ext_module_done", target=target, module="dynamics", stats=stats)
-        return stats
+        return self._sync_feed("dynamics", target, client, uid, limit_override, full, dry_run)
 
     # ------------------------------------------------------------------
     # Articles (Opus + legacy cv HTML)
@@ -629,86 +549,91 @@ class BilibiliArchiver:
         full: bool = False,
         dry_run: bool = False,
     ) -> ExtendedModuleStats:
-        stats = ExtendedModuleStats()
-        self._emit("ext_module_start", target=target, module="articles")
-        archived = self.state.read_namespace_archive(target.id, "articles")
-        scan_limit = None if full else target.archive.articles_limit
-        save_limit = limit_override
+        return self._sync_feed("articles", target, client, uid, limit_override, full, dry_run)
 
-        pn = 1
-        ps = 30
-        consecutive_archived = 0
-        pending_seen = 0
-        stop = False
-        while not stop:
-            try:
+    @staticmethod
+    def _feed_items(client: BilibiliWebClient, uid: int, dynamic: bool) -> Iterator[dict[str, Any]]:
+        offset, pn, ps = "", 1, 30
+        while True:
+            if dynamic:
+                page = client.get_dynamics_page(uid, offset=offset)
+                raw = page.get("items")
+            else:
                 page = client.get_articles_page(uid, pn=pn, ps=ps)
-            except (BilibiliRiskControlError, BilibiliAuthError) as exc:
-                self._emit("ext_module_done", target=target, module="articles", stats=stats)
-                raise _ModuleInterrupted("articles", stats, exc) from exc
-            articles = [a for a in (page.get("articles") or []) if isinstance(a, dict)]
-            if not articles:
+                raw = page.get("articles")
+            items = [item for item in raw or () if isinstance(item, dict)]
+            if not items:
                 break
-
-            for meta in articles:
-                cv_id = str(meta.get("id") or "")
-                if not cv_id:
-                    continue
-                if scan_limit is not None and stats.discovered >= scan_limit:
-                    stop = True
+            yield from items
+            if dynamic:
+                next_offset = str(page.get("offset") or "")
+                if not page.get("has_more") or not next_offset or next_offset == offset:
                     break
-                if save_limit is not None and (pending_seen if dry_run else stats.saved) >= save_limit:
-                    stop = True
+                offset = next_offset
+            else:
+                total = int(page.get("count") or 0)
+                if len(items) < ps or (total > 0 and pn * ps >= total):
+                    break
+                pn += 1
+
+    def _sync_feed(
+        self, module: str, target: ResolvedTarget, client: BilibiliWebClient, uid: int,
+        limit: int | None, full: bool, dry_run: bool,
+    ) -> ExtendedModuleStats:
+        stats = ExtendedModuleStats()
+        self._emit("ext_module_start", target=target, module=module)
+        archived = self.state.read_namespace_archive(target.id, module)
+        dynamic = module == "dynamics"
+        kind = "dynamic" if dynamic else "article"
+        scan_limit = target.archive.dynamics_limit if dynamic else target.archive.articles_limit
+        save = self._save_single_dynamic if dynamic else self._save_single_article
+        consecutive = pending = 0
+        try:
+            for item in self._feed_items(client, uid, dynamic):
+                item_id = str(item.get("id_str" if dynamic else "id") or "")
+                if not item_id:
+                    continue
+                if not full and scan_limit is not None and stats.discovered >= scan_limit:
+                    break
+                if limit is not None and (pending if dry_run else stats.saved) >= limit:
                     break
 
                 stats.discovered += 1
-                key = f"cv{cv_id}"
+                key = item_id if dynamic else f"cv{item_id}"
                 if key in archived:
                     stats.already_archived += 1
-                    consecutive_archived += 1
-                    if not full and consecutive_archived >= 2:
-                        stop = True
+                    if not dynamic or not self._is_pinned_dynamic(item):
+                        consecutive += 1
+                    if not full and consecutive >= 2:
                         break
                     continue
 
-                consecutive_archived = 0
-                pending_seen += 1
+                consecutive = 0
+                pending += 1
                 if dry_run:
                     continue
-
+                url = f"https://t.bilibili.com/{key}" if dynamic else f"https://www.bilibili.com/read/{key}"
                 try:
-                    self._save_single_article(target, client, meta)
-                    self.state.append_namespace_archive(target.id, "articles", key)
+                    save(target, client, item)
+                    self.state.append_namespace_archive(target.id, module, key)
                     archived.add(key)
-                    self.state.remove_failure(
-                        target.id,
-                        f"https://www.bilibili.com/read/cv{cv_id}",
-                        item_type="article",
-                    )
+                    self.state.remove_failure(target.id, url, item_type=kind)
                     stats.saved += 1
-                except (BilibiliRiskControlError, BilibiliAuthError) as exc:
-                    self._emit("ext_module_done", target=target, module="articles", stats=stats)
-                    raise _ModuleInterrupted("articles", stats, exc) from exc
+                except (BilibiliRiskControlError, BilibiliAuthError):
+                    raise
                 except Exception as exc:
                     stats.failed += 1
-                    stats.errors.append(f"article cv{cv_id}: {exc}")
+                    stats.errors.append(f"{kind} {key}: {exc}")
                     self.state.record_failure(
-                        target_id=target.id,
-                        platform=target.platform.value,
-                        url=f"https://www.bilibili.com/read/cv{cv_id}",
-                        video_id=key,
-                        title=str(meta.get("title") or key),
-                        error=str(exc),
-                        item_type="article",
-                        extra={"cv_id": cv_id, "meta": meta},
+                        target_id=target.id, platform=target.platform.value, url=url, video_id=key,
+                        title=f"动态 {key}" if dynamic else str(item.get("title") or key),
+                        error=str(exc), item_type=kind,
+                        extra={"dynamic_id": key} if dynamic else {"cv_id": item_id, "meta": item},
                     )
-
-            total = int(page.get("count") or 0)
-            if len(articles) < ps or (total > 0 and pn * ps >= total):
-                break
-            pn += 1
-
-        self._emit("ext_module_done", target=target, module="articles", stats=stats)
+        except (BilibiliRiskControlError, BilibiliAuthError) as exc:
+            self._emit("ext_module_done", target=target, module=module, stats=stats)
+            raise _ModuleInterrupted(module, stats, exc) from exc
+        self._emit("ext_module_done", target=target, module=module, stats=stats)
         return stats
 
     # ------------------------------------------------------------------
