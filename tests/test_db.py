@@ -12,6 +12,34 @@ from biliyt.db import ArchiveDB, extract_srt_plain_text, rebuild_target_from_dis
 from biliyt.platform import Platform
 
 
+def test_rebuild_can_resume_after_interruption(tmp_path: Path, monkeypatch) -> None:
+    cfg = AppConfig(targets=[TargetConfig(id="demo", source="42")])
+    target = resolve_target(cfg, cfg.targets[0], tmp_path)
+    folder = target.download_dir
+    folder.mkdir(parents=True)
+    for name in ("A", "B", "C"):
+        (folder / f"{name}.info.json").write_text(json.dumps({"id": name}), encoding="utf-8")
+    (folder / "A.comments.json").write_text("{", encoding="utf-8")
+    (folder / "C.fr.srt").write_text("1\n00:00:01,000 --> 00:00:02,000\n可恢复", encoding="utf-8")
+    with ArchiveDB(target.state_dir / "biliyt.db") as db:
+        original = db.upsert_video
+
+        def interrupted(**kwargs):
+            original(**kwargs)
+            if kwargs["info"]["id"] == "C":
+                raise KeyboardInterrupt
+
+        with monkeypatch.context() as m, pytest.raises(KeyboardInterrupt):
+            m.setattr(db, "upsert_video", interrupted)
+            rebuild_target_from_disk(db, target)
+        assert not db._conn.in_transaction
+        errors = []
+        assert rebuild_target_from_disk(db, target, errors=errors)["videos"] == 3
+        assert len(errors) == 1 and "A.comments.json" in errors[0]
+        assert db.stats()["counts"]["videos"] == 3
+        assert len(db.search("可恢复")) == 1
+
+
 def test_extract_srt_plain_text(tmp_path: Path) -> None:
     srt = tmp_path / "demo.ai-zh.srt"
     srt.write_text(
