@@ -91,3 +91,4 @@ state/
 ## 许可证
 
 基于 [MIT License](LICENSE) 开源。
+[开发计划](docs/development-plan.md) · [离线性能与验收报告](docs/performance.md) · [历史缺陷与回归保护](docs/regressions.md)
