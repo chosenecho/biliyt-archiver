@@ -56,28 +56,16 @@ class ProbeResult:
 class _CaptureLogger:
     """Capture yt-dlp log messages so errors can be surfaced cleanly and persisted."""
 
-    def __init__(self, on_message: Callable[[str, str], None] | None = None) -> None:
-        self.warnings: list[str] = []
+    def __init__(self) -> None:
         self.errors: list[str] = []
-        self._on_message = on_message
 
     def debug(self, msg: str) -> None:
-        if msg.startswith("[debug]"):
-            return
+        pass
 
-    def info(self, msg: str) -> None:
-        if self._on_message:
-            self._on_message("info", msg)
-
-    def warning(self, msg: str) -> None:
-        self.warnings.append(msg)
-        if self._on_message:
-            self._on_message("warning", msg)
+    info = warning = debug
 
     def error(self, msg: str) -> None:
         self.errors.append(msg)
-        if self._on_message:
-            self._on_message("error", msg)
 
 
 def _entry_url(entry: dict[str, Any], platform: Platform, fallback_url: str) -> str:

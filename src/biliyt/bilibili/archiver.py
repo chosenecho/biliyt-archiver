@@ -1183,17 +1183,23 @@ class BilibiliArchiver:
             return results
 
         cfg = target.archive
-        wanted_profile = ("profile" in only) if only is not None else cfg.profile
-        wanted_favorites = ("favorites" in only) if only is not None else cfg.favorites
-        wanted_articles = ("articles" in only) if only is not None else cfg.articles
-        wanted_dynamics = ("dynamics" in only) if only is not None else cfg.dynamics
-        wanted_comments = (
-            ("comments" in only)
-            if only is not None
-            else (cfg.comments.enabled and cfg.comments.strategy != "off")
-        )
-
-        if not any((wanted_profile, wanted_favorites, wanted_articles, wanted_dynamics, wanted_comments)):
+        batch = {"full": full, "limit_override": limit_override}
+        modules = {
+            "profile": (cfg.profile, self.sync_profile, {}),
+            "favorites": (cfg.favorites, self.sync_favorites, {"full": full}),
+            "articles": (cfg.articles, self.sync_articles, batch),
+            "dynamics": (cfg.dynamics, self.sync_dynamics, batch),
+            "comments": (
+                cfg.comments.enabled and cfg.comments.strategy != "off",
+                self.sync_comments,
+                {**batch, "refresh": refresh_comments},
+            ),
+        }
+        selected = [
+            (name, sync, options) for name, (enabled, sync, options) in modules.items()
+            if (name in only if only is not None else enabled)
+        ]
+        if not selected:
             return results
 
         uid = extract_bilibili_uid(target.source)
@@ -1206,44 +1212,8 @@ class BilibiliArchiver:
 
         with self._client_factory(target) as client:
             try:
-                if wanted_profile:
-                    results["profile"] = self.sync_profile(target, client, uid, dry_run=dry_run)
-                if wanted_favorites:
-                    results["favorites"] = self.sync_favorites(
-                        target,
-                        client,
-                        uid,
-                        full=full,
-                        dry_run=dry_run,
-                    )
-                if wanted_articles:
-                    results["articles"] = self.sync_articles(
-                        target,
-                        client,
-                        uid,
-                        limit_override=limit_override,
-                        full=full,
-                        dry_run=dry_run,
-                    )
-                if wanted_dynamics:
-                    results["dynamics"] = self.sync_dynamics(
-                        target,
-                        client,
-                        uid,
-                        limit_override=limit_override,
-                        full=full,
-                        dry_run=dry_run,
-                    )
-                if wanted_comments:
-                    results["comments"] = self.sync_comments(
-                        target,
-                        client,
-                        uid,
-                        limit_override=limit_override,
-                        full=full,
-                        dry_run=dry_run,
-                        refresh=refresh_comments,
-                    )
+                for name, sync, options in selected:
+                    results[name] = sync(target, client, uid, dry_run=dry_run, **options)
             except _ModuleInterrupted as interrupted:
                 results[interrupted.module] = interrupted.stats
                 results["circuit_breaker"] = ExtendedModuleStats(
