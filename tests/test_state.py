@@ -6,6 +6,20 @@ from uuid import UUID
 from biliyt.state import RunReport, StateStore, TargetRunSummary
 
 
+def test_archive_refreshes_from_disk_and_returns_independent_sets(tmp_path: Path) -> None:
+    store = StateStore(tmp_path)
+    store.append_archive_entries("a", ["mock x", "mock x"])
+    store.read_archive_entries("a").clear()
+    assert store.read_archive_entries("a") == {"mock x"}
+    assert store.read_archive_entries("b") == set()
+    StateStore(tmp_path).append_archive_entries("a", ["mock y"])
+    assert store.read_archive_video_ids("a") == {"x", "y"}
+    store.archive_path("a").write_text("new\n", encoding="utf-8")
+    assert store.read_archive_video_ids("a") == {"new"}
+    store.archive_path("a").unlink()
+    assert store.read_archive_video_ids("a") == set()
+
+
 def test_archive_and_failed_queue_lifecycle(tmp_path: Path) -> None:
     store = StateStore(tmp_path / "state")
     arch = store.archive_path("bili_1")

@@ -24,6 +24,7 @@ BASE = "ff75e45355750ce17f23c0625a97fb96ee201efc"
 ROOT = Path(__file__).resolve().parents[1]
 NOW = datetime(2026, 12, 12, tzinfo=timezone.utc)
 CASES = [
+    "CprobeLarge-10000",
     "A1",
     "A2",
     "D1",
@@ -171,7 +172,7 @@ def fixture(root, case, counts):
 
         return extended
 
-    new = {"B": 0, "C1": 1, "C10": 10, "Cprobe": 100}.get(op, 8)
+    new = {"B": 0, "C1": 1, "C10": 10, "Cprobe": 100, "CprobeLarge": 10000}.get(op, 8)
     feed = [{"id": f"BVnew{i}"} for i in range(new)]
     if n:
         lines = [f"mock BV{i}\n" for i in range(n)]
@@ -220,10 +221,10 @@ def fixture(root, case, counts):
 
     def sync():
         nonlocal folder
-        if op in ("B", "Cprobe"):
+        if op == "B" or op.startswith("Cprobe"):
             probe = engine.probe_target(target)
             assert not probe.error
-            if op == "Cprobe":
+            if op.startswith("Cprobe"):
                 assert len(probe.pending) == new
                 return [asdict(e) for e in probe.entries]
         results = []
