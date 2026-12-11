@@ -96,8 +96,9 @@ class StateStore:
         self._entries: set[str] = set()
 
     def ensure_dirs(self) -> None:
-        self.archives_dir.mkdir(parents=True, exist_ok=True)
-        self.reports_dir.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            self.archives_dir.mkdir(parents=True, exist_ok=True)
+            self.reports_dir.mkdir(parents=True, exist_ok=True)
 
     @contextmanager
     def acquire_sync_lock(self) -> Iterator[Path]:
@@ -285,48 +286,28 @@ class StateStore:
         extra: dict[str, object] | None = None,
     ) -> FailedRecord:
         with self._lock:
-            all_records = self.load_failed()
-            key = (target_id, item_type, url)
-            updated: FailedRecord | None = None
-            new_records: list[FailedRecord] = []
-
-            for rec in all_records:
-                if (rec.target_id, rec.item_type, rec.url) == key:
-                    merged_extra = dict(rec.extra)
-                    if extra:
-                        merged_extra.update(extra)
-                    updated = FailedRecord(
-                        target_id=target_id,
-                        platform=platform,
-                        url=url,
-                        video_id=video_id or rec.video_id,
-                        title=title or rec.title,
-                        error=error,
-                        attempts=rec.attempts + 1,
-                        failed_at=_utc_now_iso(),
-                        item_type=item_type,
-                        extra=merged_extra,
-                    )
-                    new_records.append(updated)
-                else:
-                    new_records.append(rec)
+            records = self.load_failed()
+            updated = None
+            for rec in records:
+                if (rec.target_id, rec.item_type, rec.url) != (target_id, item_type, url):
+                    continue
+                rec.platform = platform
+                rec.video_id = video_id or rec.video_id
+                rec.title = title or rec.title
+                rec.error = error
+                rec.attempts += 1
+                rec.failed_at = _utc_now_iso()
+                rec.extra.update(extra or {})
+                updated = rec
 
             if updated is None:
                 updated = FailedRecord(
-                    target_id=target_id,
-                    platform=platform,
-                    url=url,
-                    video_id=video_id,
-                    title=title,
-                    error=error,
-                    attempts=1,
-                    failed_at=_utc_now_iso(),
-                    item_type=item_type,
-                    extra=dict(extra or {}),
+                    target_id=target_id, platform=platform, url=url, video_id=video_id,
+                    title=title, error=error, item_type=item_type, extra=dict(extra or {}),
                 )
-                new_records.append(updated)
+                records.append(updated)
 
-            self._write_failed(new_records)
+            self._write_failed(records)
             return updated
 
     def remove_failure(

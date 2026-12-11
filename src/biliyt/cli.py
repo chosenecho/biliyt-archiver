@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import sys
+from collections import Counter
 from contextlib import nullcontext
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -469,12 +470,13 @@ def status(
     table.add_column("失败", justify="right", style="red", no_wrap=True)
     table.add_column("输出目录", style="dim")
 
+    failures = Counter(r.target_id for r in state.load_failed())
     for t in targets:
         archived_n = len(state.read_archive_entries(t.id))
         dyn_n = state.count_namespace_archive(t.id, "dynamics")
         art_n = state.count_namespace_archive(t.id, "articles")
         cmt_n = state.count_namespace_archive(t.id, "comments")
-        failed_n = len(state.load_failed(t.id))
+        failed_n = failures[t.id]
         table.add_row(
             t.id,
             t.platform.value,
