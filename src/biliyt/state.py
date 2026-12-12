@@ -94,6 +94,7 @@ class StateStore:
         # Keep only the current target's parsed video IDs. The file remains authoritative.
         self._version: tuple[Path, int, int, int] | None = None
         self._entries: set[str] = set()
+        self._needs_archive_newline = False
 
     def ensure_dirs(self) -> None:
         with self._lock:
@@ -167,8 +168,9 @@ class StateStore:
         """Called under the store lock. Reload after replacement, deletion or external writes."""
         version = self._archive_version(path)
         if version is None or version != self._version:
-            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines() if version else ()
-            self._entries = {key for line in lines if (key := line.strip())}
+            content = path.read_text(encoding="utf-8", errors="ignore") if version else ""
+            self._needs_archive_newline = bool(content) and not content.endswith("\n")
+            self._entries = {key for line in content.splitlines() if (key := line.strip())}
             self._version = version
         return self._entries
 
@@ -185,7 +187,10 @@ class StateStore:
             if added:
                 self.ensure_dirs()
                 with path.open("a", encoding="utf-8") as fh:
+                    if self._needs_archive_newline:
+                        fh.write("\n")
                     fh.writelines(f"{key}\n" for key in added)
+                self._needs_archive_newline = False
                 existing.update(added)
                 self._version = self._archive_version(path)
             return added
