@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from bisect import bisect_left
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -553,7 +555,8 @@ class ArchiveDB:
             url = f"https://www.bilibili.com/video/{video_id}"
         now = _utc_now_iso()
 
-        with self._conn:
+        # A rebuild owns a bounded outer transaction. Live sync still commits each item.
+        with nullcontext() if self._conn.in_transaction else self._conn:
             self._conn.execute(
                 """
                 INSERT INTO videos(
@@ -1094,14 +1097,24 @@ class ArchiveDB:
 # ---------------------------------------------------------------------------
 
 
-def _find_best_subtitle(base_dir: Path, stem: str) -> Path | None:
+def _find_best_subtitle(base_dir: Path, stem: str, cache: dict[Path, list[Path]] | None) -> Path | None:
     preferred_suffixes = (".ai-zh.srt", ".zh-Hans.srt", ".zh-CN.srt", ".zh.srt", ".zh-Hant.srt", ".en.srt")
     for suf in preferred_suffixes:
         cand = base_dir / f"{stem}{suf}"
         if cand.exists():
             return cand
-    for cand in sorted(base_dir.iterdir()):
-        if cand.is_file() and cand.name.startswith(stem) and cand.suffix.lower() in {".srt", ".vtt"}:
+    # A rebuild can have thousands of metadata files and no subtitles. List once per folder.
+    if cache is None:
+        cache = {}
+    if base_dir not in cache:
+        cache[base_dir] = sorted(p for p in base_dir.iterdir() if p.suffix.lower() in {".srt", ".vtt"})
+    candidates = cache[base_dir]
+    first = bisect_left(candidates, base_dir / stem) if stem not in ("", ".", "..") else 0
+    for i in range(first, len(candidates)):
+        cand = candidates[i]
+        if not cand.name.lower().startswith(stem.lower()):
+            break
+        if cand.name.startswith(stem) and cand.is_file():
             return cand
     return None
 
@@ -1128,6 +1141,7 @@ def index_video_info_file(
     *,
     errors: list[str] | None = None,
     paths: dict[str, Path | str | None] | None = None,
+    subtitle_cache: dict[Path, list[Path]] | None = None,
 ) -> bool:
     """Index one downloaded video's `.info.json` and sibling media/subtitle/thumbnail files."""
     try:
@@ -1142,7 +1156,7 @@ def index_video_info_file(
     stem = info_file.name.removesuffix(".info.json")
     siblings = {
         "media": _find_sibling_by_ext(info_file.parent, stem, (".mp4", ".mkv", ".webm")),
-        "subtitle": _find_best_subtitle(info_file.parent, stem),
+        "subtitle": _find_best_subtitle(info_file.parent, stem, subtitle_cache),
         "thumbnail": _find_sibling_by_ext(info_file.parent, stem, (".jpg", ".png", ".webp")),
     }
     aliases = {
@@ -1247,28 +1261,38 @@ def rebuild_target_from_disk(
             _record_err(profile_json, exc)
 
     # 2. Videos & sibling video comments
-    for info_file in sorted(root.rglob("*.info.json")):
-        if index_video_info_file(db, target, info_file, errors=errors):
+    subtitles: dict[Path, list[Path]] = {}
+    with db._conn:
+        for i, info_file in enumerate(sorted(root.rglob("*.info.json"))):
+            if i and i % 128 == 0:
+                db._conn.commit()
+            if not db._conn.in_transaction:
+                db._conn.execute("BEGIN")
+            if not index_video_info_file(db, target, info_file, errors=errors, subtitle_cache=subtitles):
+                continue
             counts["videos"] += 1
             comments_file = info_file.with_name(info_file.name.removesuffix(".info.json") + ".comments.json")
-            if comments_file.is_file():
-                try:
-                    info = json.loads(info_file.read_text(encoding="utf-8", errors="ignore"))
-                    vid = str(info.get("id") or info.get("display_id") or "")
-                    aid = str(info.get("aid") or bv_to_av(vid) or "")
-                    counts["comments"] += _index_comment_bundle(
-                        db,
-                        target=target,
-                        comment_file=comments_file,
-                        carrier_kind="video",
-                        default_oid=aid,
-                        default_rtype=1,
-                        carrier_title=str(info.get("title") or vid),
-                        source_url=str(info.get("webpage_url") or f"https://www.bilibili.com/video/{vid}"),
-                        up_uid=up_uid,
-                    )
-                except Exception as exc:
-                    _record_err(comments_file, exc)
+            if not comments_file.is_file():
+                continue
+            # A malformed comment bundle must not roll back the videos preceding it.
+            db._conn.commit()
+            try:
+                info = json.loads(info_file.read_text(encoding="utf-8", errors="ignore"))
+                vid = str(info.get("id") or info.get("display_id") or "")
+                aid = str(info.get("aid") or bv_to_av(vid) or "")
+                counts["comments"] += _index_comment_bundle(
+                    db,
+                    target=target,
+                    comment_file=comments_file,
+                    carrier_kind="video",
+                    default_oid=aid,
+                    default_rtype=1,
+                    carrier_title=str(info.get("title") or vid),
+                    source_url=str(info.get("webpage_url") or f"https://www.bilibili.com/video/{vid}"),
+                    up_uid=up_uid,
+                )
+            except Exception as exc:
+                _record_err(comments_file, exc)
 
     # 3. Dynamics & comments
     dyn_root = root / "dynamics"

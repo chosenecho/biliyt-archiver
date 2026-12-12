@@ -91,10 +91,15 @@ class StateStore:
         self.last_run_file = state_dir / "last_run.json"
         self.lock_file = state_dir / ".sync.lock"
         self._lock = threading.RLock()
+        # Keep only the current target's parsed video IDs. The file remains authoritative.
+        self._version: tuple[Path, int, int, int] | None = None
+        self._entries: set[str] = set()
+        self._needs_archive_newline = False
 
     def ensure_dirs(self) -> None:
-        self.archives_dir.mkdir(parents=True, exist_ok=True)
-        self.reports_dir.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            self.archives_dir.mkdir(parents=True, exist_ok=True)
+            self.reports_dir.mkdir(parents=True, exist_ok=True)
 
     @contextmanager
     def acquire_sync_lock(self) -> Iterator[Path]:
@@ -151,45 +156,48 @@ class StateStore:
         self.ensure_dirs()
         return self.archives_dir / f"{target_id}.txt"
 
+    @staticmethod
+    def _archive_version(path: Path) -> tuple[Path, int, int, int] | None:
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            return None
+        return path, st.st_ino, st.st_size, st.st_mtime_ns
+
+    def _video_entries(self, path: Path) -> set[str]:
+        """Called under the store lock. Reload after replacement, deletion or external writes."""
+        version = self._archive_version(path)
+        if version is None or version != self._version:
+            content = path.read_text(encoding="utf-8", errors="ignore") if version else ""
+            self._needs_archive_newline = bool(content) and not content.endswith("\n")
+            self._entries = {key for line in content.splitlines() if (key := line.strip())}
+            self._version = version
+        return self._entries
+
     def read_archive_entries(self, target_id: str) -> set[str]:
         with self._lock:
-            path = self.archives_dir / f"{target_id}.txt"
-            if not path.exists():
-                return set()
-            entries: set[str] = set()
-            for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-                stripped = line.strip()
-                if stripped:
-                    entries.add(stripped)
-            return entries
+            return self._video_entries(self.archives_dir / f"{target_id}.txt").copy()
 
     def append_archive_entries(self, target_id: str, entries: Iterable[str]) -> list[str]:
-        """Thread-safely append deduplicated `<extractor> <id>` entries to the target archive."""
+        """Append in input order and publish additions only once the file has closed."""
         with self._lock:
-            existing = self.read_archive_entries(target_id)
-            added: list[str] = []
-            for raw in entries:
-                stripped = raw.strip()
-                if stripped and stripped not in existing:
-                    existing.add(stripped)
-                    added.append(stripped)
+            path = self.archives_dir / f"{target_id}.txt"
+            existing = self._video_entries(path)
+            added = [key for key in dict.fromkeys(raw.strip() for raw in entries) if key and key not in existing]
             if added:
-                path = self.archive_path(target_id)
+                self.ensure_dirs()
                 with path.open("a", encoding="utf-8") as fh:
-                    for line in added:
-                        fh.write(f"{line}\n")
+                    if self._needs_archive_newline:
+                        fh.write("\n")
+                    fh.writelines(f"{key}\n" for key in added)
+                self._needs_archive_newline = False
+                existing.update(added)
+                self._version = self._archive_version(path)
             return added
 
     def read_archive_video_ids(self, target_id: str) -> set[str]:
         """Return bare video IDs extracted from '<extractor> <id>' lines."""
-        ids: set[str] = set()
-        for entry in self.read_archive_entries(target_id):
-            parts = entry.split(maxsplit=1)
-            if len(parts) == 2:
-                ids.add(parts[1])
-            elif parts:
-                ids.add(parts[0])
-        return ids
+        return {entry.split(maxsplit=1)[-1] for entry in self.read_archive_entries(target_id)}
 
     def namespace_archive_path(self, target_id: str, namespace: str) -> Path:
         self.ensure_dirs()
@@ -267,7 +275,7 @@ class StateStore:
     def _write_failed(self, records: list[FailedRecord]) -> None:
         with self._lock:
             self.ensure_dirs()
-            content = "\n".join(json.dumps(asdict(r), ensure_ascii=False) for r in records)
+            content = "\n".join(json.dumps(vars(r), ensure_ascii=False) for r in records)
             _write_text_atomic(self.failed_file, f"{content}\n" if content else "")
 
     def record_failure(
@@ -283,48 +291,28 @@ class StateStore:
         extra: dict[str, object] | None = None,
     ) -> FailedRecord:
         with self._lock:
-            all_records = self.load_failed()
-            key = (target_id, item_type, url)
-            updated: FailedRecord | None = None
-            new_records: list[FailedRecord] = []
-
-            for rec in all_records:
-                if (rec.target_id, rec.item_type, rec.url) == key:
-                    merged_extra = dict(rec.extra)
-                    if extra:
-                        merged_extra.update(extra)
-                    updated = FailedRecord(
-                        target_id=target_id,
-                        platform=platform,
-                        url=url,
-                        video_id=video_id or rec.video_id,
-                        title=title or rec.title,
-                        error=error,
-                        attempts=rec.attempts + 1,
-                        failed_at=_utc_now_iso(),
-                        item_type=item_type,
-                        extra=merged_extra,
-                    )
-                    new_records.append(updated)
-                else:
-                    new_records.append(rec)
+            records = self.load_failed()
+            updated = None
+            for rec in records:
+                if (rec.target_id, rec.item_type, rec.url) != (target_id, item_type, url):
+                    continue
+                rec.platform = platform
+                rec.video_id = video_id or rec.video_id
+                rec.title = title or rec.title
+                rec.error = error
+                rec.attempts += 1
+                rec.failed_at = _utc_now_iso()
+                rec.extra.update(extra or {})
+                updated = rec
 
             if updated is None:
                 updated = FailedRecord(
-                    target_id=target_id,
-                    platform=platform,
-                    url=url,
-                    video_id=video_id,
-                    title=title,
-                    error=error,
-                    attempts=1,
-                    failed_at=_utc_now_iso(),
-                    item_type=item_type,
-                    extra=dict(extra or {}),
+                    target_id=target_id, platform=platform, url=url, video_id=video_id,
+                    title=title, error=error, item_type=item_type, extra=dict(extra or {}),
                 )
-                new_records.append(updated)
+                records.append(updated)
 
-            self._write_failed(new_records)
+            self._write_failed(records)
             return updated
 
     def remove_failure(

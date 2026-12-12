@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -432,87 +433,7 @@ class BilibiliArchiver:
         full: bool = False,
         dry_run: bool = False,
     ) -> ExtendedModuleStats:
-        stats = ExtendedModuleStats()
-        self._emit("ext_module_start", target=target, module="dynamics")
-        archived = self.state.read_namespace_archive(target.id, "dynamics")
-        scan_limit = None if full else target.archive.dynamics_limit
-        save_limit = limit_override
-
-        offset = ""
-        consecutive_archived = 0
-        pending_seen = 0
-        stop = False
-
-        while not stop:
-            try:
-                page = client.get_dynamics_page(uid, offset=offset)
-            except (BilibiliRiskControlError, BilibiliAuthError) as exc:
-                self._emit("ext_module_done", target=target, module="dynamics", stats=stats)
-                raise _ModuleInterrupted("dynamics", stats, exc) from exc
-            items = [it for it in (page.get("items") or []) if isinstance(it, dict)]
-            if not items:
-                break
-
-            for item in items:
-                dyn_id = str(item.get("id_str") or "")
-                if not dyn_id:
-                    continue
-                if scan_limit is not None and stats.discovered >= scan_limit:
-                    stop = True
-                    break
-                if save_limit is not None and (pending_seen if dry_run else stats.saved) >= save_limit:
-                    stop = True
-                    break
-
-                stats.discovered += 1
-                is_pinned = self._is_pinned_dynamic(item)
-
-                if dyn_id in archived:
-                    stats.already_archived += 1
-                    if not is_pinned:
-                        consecutive_archived += 1
-                    # Incremental early stop once we hit 2 consecutive non-pinned archived items
-                    if not full and consecutive_archived >= 2:
-                        stop = True
-                        break
-                    continue
-
-                consecutive_archived = 0
-                pending_seen += 1
-                if dry_run:
-                    continue
-
-                try:
-                    self._save_single_dynamic(target, client, item)
-                    self.state.append_namespace_archive(target.id, "dynamics", dyn_id)
-                    archived.add(dyn_id)
-                    self.state.remove_failure(target.id, f"https://t.bilibili.com/{dyn_id}", item_type="dynamic")
-                    stats.saved += 1
-                except (BilibiliRiskControlError, BilibiliAuthError) as exc:
-                    self._emit("ext_module_done", target=target, module="dynamics", stats=stats)
-                    raise _ModuleInterrupted("dynamics", stats, exc) from exc
-                except Exception as exc:
-                    stats.failed += 1
-                    stats.errors.append(f"dynamic {dyn_id}: {exc}")
-                    self.state.record_failure(
-                        target_id=target.id,
-                        platform=target.platform.value,
-                        url=f"https://t.bilibili.com/{dyn_id}",
-                        video_id=dyn_id,
-                        title=f"动态 {dyn_id}",
-                        error=str(exc),
-                        item_type="dynamic",
-                        extra={"dynamic_id": dyn_id},
-                    )
-
-            has_more = bool(page.get("has_more"))
-            next_offset = str(page.get("offset") or "")
-            if not has_more or not next_offset or next_offset == offset:
-                break
-            offset = next_offset
-
-        self._emit("ext_module_done", target=target, module="dynamics", stats=stats)
-        return stats
+        return self._sync_feed("dynamics", target, client, uid, limit_override, full, dry_run)
 
     # ------------------------------------------------------------------
     # Articles (Opus + legacy cv HTML)
@@ -628,86 +549,91 @@ class BilibiliArchiver:
         full: bool = False,
         dry_run: bool = False,
     ) -> ExtendedModuleStats:
-        stats = ExtendedModuleStats()
-        self._emit("ext_module_start", target=target, module="articles")
-        archived = self.state.read_namespace_archive(target.id, "articles")
-        scan_limit = None if full else target.archive.articles_limit
-        save_limit = limit_override
+        return self._sync_feed("articles", target, client, uid, limit_override, full, dry_run)
 
-        pn = 1
-        ps = 30
-        consecutive_archived = 0
-        pending_seen = 0
-        stop = False
-        while not stop:
-            try:
+    @staticmethod
+    def _feed_items(client: BilibiliWebClient, uid: int, dynamic: bool) -> Iterator[dict[str, Any]]:
+        offset, pn, ps = "", 1, 30
+        while True:
+            if dynamic:
+                page = client.get_dynamics_page(uid, offset=offset)
+                raw = page.get("items")
+            else:
                 page = client.get_articles_page(uid, pn=pn, ps=ps)
-            except (BilibiliRiskControlError, BilibiliAuthError) as exc:
-                self._emit("ext_module_done", target=target, module="articles", stats=stats)
-                raise _ModuleInterrupted("articles", stats, exc) from exc
-            articles = [a for a in (page.get("articles") or []) if isinstance(a, dict)]
-            if not articles:
+                raw = page.get("articles")
+            items = [item for item in raw or () if isinstance(item, dict)]
+            if not items:
                 break
-
-            for meta in articles:
-                cv_id = str(meta.get("id") or "")
-                if not cv_id:
-                    continue
-                if scan_limit is not None and stats.discovered >= scan_limit:
-                    stop = True
+            yield from items
+            if dynamic:
+                next_offset = str(page.get("offset") or "")
+                if not page.get("has_more") or not next_offset or next_offset == offset:
                     break
-                if save_limit is not None and (pending_seen if dry_run else stats.saved) >= save_limit:
-                    stop = True
+                offset = next_offset
+            else:
+                total = int(page.get("count") or 0)
+                if len(items) < ps or (total > 0 and pn * ps >= total):
+                    break
+                pn += 1
+
+    def _sync_feed(
+        self, module: str, target: ResolvedTarget, client: BilibiliWebClient, uid: int,
+        limit: int | None, full: bool, dry_run: bool,
+    ) -> ExtendedModuleStats:
+        stats = ExtendedModuleStats()
+        self._emit("ext_module_start", target=target, module=module)
+        archived = self.state.read_namespace_archive(target.id, module)
+        dynamic = module == "dynamics"
+        kind = "dynamic" if dynamic else "article"
+        scan_limit = target.archive.dynamics_limit if dynamic else target.archive.articles_limit
+        save = self._save_single_dynamic if dynamic else self._save_single_article
+        consecutive = pending = 0
+        try:
+            for item in self._feed_items(client, uid, dynamic):
+                item_id = str(item.get("id_str" if dynamic else "id") or "")
+                if not item_id:
+                    continue
+                if not full and scan_limit is not None and stats.discovered >= scan_limit:
+                    break
+                if limit is not None and (pending if dry_run else stats.saved) >= limit:
                     break
 
                 stats.discovered += 1
-                key = f"cv{cv_id}"
+                key = item_id if dynamic else f"cv{item_id}"
                 if key in archived:
                     stats.already_archived += 1
-                    consecutive_archived += 1
-                    if not full and consecutive_archived >= 2:
-                        stop = True
+                    if not dynamic or not self._is_pinned_dynamic(item):
+                        consecutive += 1
+                    if not full and consecutive >= 2:
                         break
                     continue
 
-                consecutive_archived = 0
-                pending_seen += 1
+                consecutive = 0
+                pending += 1
                 if dry_run:
                     continue
-
+                url = f"https://t.bilibili.com/{key}" if dynamic else f"https://www.bilibili.com/read/{key}"
                 try:
-                    self._save_single_article(target, client, meta)
-                    self.state.append_namespace_archive(target.id, "articles", key)
+                    save(target, client, item)
+                    self.state.append_namespace_archive(target.id, module, key)
                     archived.add(key)
-                    self.state.remove_failure(
-                        target.id,
-                        f"https://www.bilibili.com/read/cv{cv_id}",
-                        item_type="article",
-                    )
+                    self.state.remove_failure(target.id, url, item_type=kind)
                     stats.saved += 1
-                except (BilibiliRiskControlError, BilibiliAuthError) as exc:
-                    self._emit("ext_module_done", target=target, module="articles", stats=stats)
-                    raise _ModuleInterrupted("articles", stats, exc) from exc
+                except (BilibiliRiskControlError, BilibiliAuthError):
+                    raise
                 except Exception as exc:
                     stats.failed += 1
-                    stats.errors.append(f"article cv{cv_id}: {exc}")
+                    stats.errors.append(f"{kind} {key}: {exc}")
                     self.state.record_failure(
-                        target_id=target.id,
-                        platform=target.platform.value,
-                        url=f"https://www.bilibili.com/read/cv{cv_id}",
-                        video_id=key,
-                        title=str(meta.get("title") or key),
-                        error=str(exc),
-                        item_type="article",
-                        extra={"cv_id": cv_id, "meta": meta},
+                        target_id=target.id, platform=target.platform.value, url=url, video_id=key,
+                        title=f"动态 {key}" if dynamic else str(item.get("title") or key),
+                        error=str(exc), item_type=kind,
+                        extra={"dynamic_id": key} if dynamic else {"cv_id": item_id, "meta": item},
                     )
-
-            total = int(page.get("count") or 0)
-            if len(articles) < ps or (total > 0 and pn * ps >= total):
-                break
-            pn += 1
-
-        self._emit("ext_module_done", target=target, module="articles", stats=stats)
+        except (BilibiliRiskControlError, BilibiliAuthError) as exc:
+            self._emit("ext_module_done", target=target, module=module, stats=stats)
+            raise _ModuleInterrupted(module, stats, exc) from exc
+        self._emit("ext_module_done", target=target, module=module, stats=stats)
         return stats
 
     # ------------------------------------------------------------------
@@ -1004,8 +930,7 @@ class BilibiliArchiver:
             "top": enriched_top,
         }
 
-    def _discover_comment_carriers(self, target: ResolvedTarget) -> list[_CommentCarrier]:
-        carriers: list[_CommentCarrier] = []
+    def _discover_comment_carriers(self, target: ResolvedTarget) -> Iterator[_CommentCarrier]:
         enabled_targets = set(target.archive.comments.targets)
 
         if "videos" in enabled_targets:
@@ -1030,18 +955,16 @@ class BilibiliArchiver:
                         or _parse_unix_datetime(info.get("release_timestamp"))
                         or _parse_upload_date(info.get("upload_date"))
                     )
-                    carriers.append(
-                        _CommentCarrier(
-                            kind="videos",
-                            oid=str(aid),
-                            rtype=1,
-                            title=str(info.get("title") or bvid),
-                            json_path=info_file.with_name(f"{stem}.comments.json"),
-                            md_path=info_file.with_name(f"{stem}.comments.md"),
-                            archive_key=f"video:{aid}",
-                            source_url=str(info.get("webpage_url") or f"https://www.bilibili.com/video/{bvid}"),
-                            published_at=pub_dt,
-                        )
+                    yield _CommentCarrier(
+                        kind="videos",
+                        oid=str(aid),
+                        rtype=1,
+                        title=str(info.get("title") or bvid),
+                        json_path=info_file.with_name(f"{stem}.comments.json"),
+                        md_path=info_file.with_name(f"{stem}.comments.md"),
+                        archive_key=f"video:{aid}",
+                        source_url=str(info.get("webpage_url") or f"https://www.bilibili.com/video/{bvid}"),
+                        published_at=pub_dt,
                     )
 
         if "articles" in enabled_targets:
@@ -1057,18 +980,16 @@ class BilibiliArchiver:
                     if not cv_id:
                         continue
                     pub_dt = _parse_unix_datetime(meta.get("publish_time"))
-                    carriers.append(
-                        _CommentCarrier(
-                            kind="articles",
-                            oid=cv_id,
-                            rtype=12,
-                            title=str(meta.get("title") or f"专栏 cv{cv_id}"),
-                            json_path=art_file.with_name("comments.json"),
-                            md_path=art_file.with_name("comments.md"),
-                            archive_key=f"article:{cv_id}",
-                            source_url=f"https://www.bilibili.com/read/cv{cv_id}",
-                            published_at=pub_dt,
-                        )
+                    yield _CommentCarrier(
+                        kind="articles",
+                        oid=cv_id,
+                        rtype=12,
+                        title=str(meta.get("title") or f"专栏 cv{cv_id}"),
+                        json_path=art_file.with_name("comments.json"),
+                        md_path=art_file.with_name("comments.md"),
+                        archive_key=f"article:{cv_id}",
+                        source_url=f"https://www.bilibili.com/read/cv{cv_id}",
+                        published_at=pub_dt,
                     )
 
         if "dynamics" in enabled_targets:
@@ -1087,21 +1008,17 @@ class BilibiliArchiver:
                         continue
                     author_mod = (item.get("modules") or {}).get("module_author") or {}
                     pub_dt = _parse_unix_datetime(author_mod.get("pub_ts"))
-                    carriers.append(
-                        _CommentCarrier(
-                            kind="dynamics",
-                            oid=oid,
-                            rtype=rtype,
-                            title=f"动态 {dyn_id}",
-                            json_path=dyn_file.with_name("comments.json"),
-                            md_path=dyn_file.with_name("comments.md"),
-                            archive_key=f"dynamic:{rtype}:{oid}",
-                            source_url=f"https://t.bilibili.com/{dyn_id}",
-                            published_at=pub_dt,
-                        )
+                    yield _CommentCarrier(
+                        kind="dynamics",
+                        oid=oid,
+                        rtype=rtype,
+                        title=f"动态 {dyn_id}",
+                        json_path=dyn_file.with_name("comments.json"),
+                        md_path=dyn_file.with_name("comments.md"),
+                        archive_key=f"dynamic:{rtype}:{oid}",
+                        source_url=f"https://t.bilibili.com/{dyn_id}",
+                        published_at=pub_dt,
                     )
-
-        return carriers
 
     def _should_refresh_archived_comment(
         self,
@@ -1119,6 +1036,57 @@ class BilibiliArchiver:
         if last_fetched is not None and (now - last_fetched) < _COMMENT_REFRESH_MIN_INTERVAL:
             return False
         return True
+
+    def _save_comments(
+        self, target: ResolvedTarget, client: BilibiliWebClient, uid: int, carrier: _CommentCarrier,
+    ) -> str:
+        ccfg = target.archive.comments
+        bundle = self.fetch_curated_comments(
+            client,
+            oid=carrier.oid,
+            rtype=carrier.rtype,
+            up_uid=uid,
+            top_n=ccfg.top_n,
+            include_pinned=ccfg.include_pinned,
+            include_up_replies=ccfg.include_up_replies,
+            max_sub_replies_per_root=ccfg.max_sub_replies_per_root,
+        )
+        _write_json(carrier.json_path, bundle)
+        _write_text(
+            carrier.md_path,
+            render_comments_markdown(
+                title=carrier.title,
+                oid=carrier.oid,
+                rtype=carrier.rtype,
+                bundle=bundle,
+                up_uid=uid,
+            ),
+        )
+        kind = carrier.kind.removesuffix("s")
+        if kind not in {"video", "dynamic", "article"}:
+            kind = {1: "video", 12: "article"}.get(carrier.rtype, "dynamic")
+        self._try_index(
+            target,
+            "comment",
+            carrier.archive_key or f"{kind}:{carrier.rtype}:{carrier.oid}",
+            lambda db: db.upsert_comments(
+                target_id=target.id,
+                carrier_kind=kind,
+                oid=carrier.oid,
+                rtype=carrier.rtype,
+                carrier_title=carrier.title,
+                source_url=carrier.source_url,
+                bundle=bundle,
+                up_uid=uid,
+            ),
+        )
+        fetched_iso = _utc_now_iso()
+        if carrier.archive_key:
+            self.state.append_namespace_archive(
+                target.id, "comments", carrier.archive_key, meta=fetched_iso, update_meta=True,
+            )
+        self.state.remove_failure(target.id, carrier.source_url, item_type="comment")
+        return fetched_iso
 
     def sync_comments(
         self,
@@ -1145,8 +1113,9 @@ class BilibiliArchiver:
         now = _utc_now()
         pending_seen = 0
 
-        for carrier in carriers:
-            if effective_limit is not None and (pending_seen if dry_run else stats.saved) >= effective_limit:
+        while effective_limit is None or (pending_seen if dry_run else stats.saved) < effective_limit:
+            carrier = next(carriers, None)
+            if carrier is None:
                 break
             stats.discovered += 1
             if not refresh and carrier.archive_key in archived_meta:
@@ -1164,55 +1133,7 @@ class BilibiliArchiver:
                 continue
 
             try:
-                bundle = self.fetch_curated_comments(
-                    client,
-                    oid=carrier.oid,
-                    rtype=carrier.rtype,
-                    up_uid=uid,
-                    top_n=ccfg.top_n,
-                    include_pinned=ccfg.include_pinned,
-                    include_up_replies=ccfg.include_up_replies,
-                    max_sub_replies_per_root=ccfg.max_sub_replies_per_root,
-                )
-                _write_json(carrier.json_path, bundle)
-                _write_text(
-                    carrier.md_path,
-                    render_comments_markdown(
-                        title=carrier.title,
-                        oid=carrier.oid,
-                        rtype=carrier.rtype,
-                        bundle=bundle,
-                        up_uid=uid,
-                    ),
-                )
-                carrier_kind_singular = {"videos": "video", "dynamics": "dynamic", "articles": "article"}.get(
-                    carrier.kind, carrier.kind
-                )
-                self._try_index(
-                    target,
-                    "comment",
-                    carrier.archive_key,
-                    lambda db: db.upsert_comments(
-                        target_id=target.id,
-                        carrier_kind=carrier_kind_singular,
-                        oid=carrier.oid,
-                        rtype=carrier.rtype,
-                        carrier_title=carrier.title,
-                        source_url=carrier.source_url,
-                        bundle=bundle,
-                        up_uid=uid,
-                    ),
-                )
-                fetched_iso = _utc_now_iso()
-                self.state.append_namespace_archive(
-                    target.id,
-                    "comments",
-                    carrier.archive_key,
-                    meta=fetched_iso,
-                    update_meta=True,
-                )
-                archived_meta[carrier.archive_key] = fetched_iso
-                self.state.remove_failure(target.id, carrier.source_url, item_type="comment")
+                archived_meta[carrier.archive_key] = self._save_comments(target, client, uid, carrier)
                 stats.saved += 1
             except (BilibiliRiskControlError, BilibiliAuthError) as exc:
                 self._emit("ext_module_done", target=target, module="comments", stats=stats)
@@ -1262,17 +1183,23 @@ class BilibiliArchiver:
             return results
 
         cfg = target.archive
-        wanted_profile = ("profile" in only) if only is not None else cfg.profile
-        wanted_favorites = ("favorites" in only) if only is not None else cfg.favorites
-        wanted_articles = ("articles" in only) if only is not None else cfg.articles
-        wanted_dynamics = ("dynamics" in only) if only is not None else cfg.dynamics
-        wanted_comments = (
-            ("comments" in only)
-            if only is not None
-            else (cfg.comments.enabled and cfg.comments.strategy != "off")
-        )
-
-        if not any((wanted_profile, wanted_favorites, wanted_articles, wanted_dynamics, wanted_comments)):
+        batch = {"full": full, "limit_override": limit_override}
+        modules = {
+            "profile": (cfg.profile, self.sync_profile, {}),
+            "favorites": (cfg.favorites, self.sync_favorites, {"full": full}),
+            "articles": (cfg.articles, self.sync_articles, batch),
+            "dynamics": (cfg.dynamics, self.sync_dynamics, batch),
+            "comments": (
+                cfg.comments.enabled and cfg.comments.strategy != "off",
+                self.sync_comments,
+                {**batch, "refresh": refresh_comments},
+            ),
+        }
+        selected = [
+            (name, sync, options) for name, (enabled, sync, options) in modules.items()
+            if (name in only if only is not None else enabled)
+        ]
+        if not selected:
             return results
 
         uid = extract_bilibili_uid(target.source)
@@ -1285,44 +1212,8 @@ class BilibiliArchiver:
 
         with self._client_factory(target) as client:
             try:
-                if wanted_profile:
-                    results["profile"] = self.sync_profile(target, client, uid, dry_run=dry_run)
-                if wanted_favorites:
-                    results["favorites"] = self.sync_favorites(
-                        target,
-                        client,
-                        uid,
-                        full=full,
-                        dry_run=dry_run,
-                    )
-                if wanted_articles:
-                    results["articles"] = self.sync_articles(
-                        target,
-                        client,
-                        uid,
-                        limit_override=limit_override,
-                        full=full,
-                        dry_run=dry_run,
-                    )
-                if wanted_dynamics:
-                    results["dynamics"] = self.sync_dynamics(
-                        target,
-                        client,
-                        uid,
-                        limit_override=limit_override,
-                        full=full,
-                        dry_run=dry_run,
-                    )
-                if wanted_comments:
-                    results["comments"] = self.sync_comments(
-                        target,
-                        client,
-                        uid,
-                        limit_override=limit_override,
-                        full=full,
-                        dry_run=dry_run,
-                        refresh=refresh_comments,
-                    )
+                for name, sync, options in selected:
+                    results[name] = sync(target, client, uid, dry_run=dry_run, **options)
             except _ModuleInterrupted as interrupted:
                 results[interrupted.module] = interrupted.stats
                 results["circuit_breaker"] = ExtendedModuleStats(
@@ -1363,63 +1254,14 @@ class BilibiliArchiver:
                     archive_key = str(extra.get("archive_key") or record.video_id or "")
                     if not oid:
                         return "failed", "失败记录缺少评论重试元数据"
-                    ccfg = target.archive.comments
-                    bundle = self.fetch_curated_comments(
-                        client,
-                        oid=oid,
-                        rtype=rtype,
-                        up_uid=uid,
-                        top_n=ccfg.top_n,
-                        include_pinned=ccfg.include_pinned,
-                        include_up_replies=ccfg.include_up_replies,
-                        max_sub_replies_per_root=ccfg.max_sub_replies_per_root,
+                    kind = str(extra.get("carrier_kind") or "")
+                    if not kind and ":" in archive_key:
+                        kind = archive_key.split(":", 1)[0]
+                    carrier = _CommentCarrier(
+                        kind=kind, oid=oid, rtype=rtype, title=title, json_path=json_path,
+                        md_path=md_path, archive_key=archive_key, source_url=record.url,
                     )
-                    _write_json(json_path, bundle)
-                    _write_text(
-                        md_path,
-                        render_comments_markdown(
-                            title=title,
-                            oid=oid,
-                            rtype=rtype,
-                            bundle=bundle,
-                            up_uid=uid,
-                        ),
-                    )
-                    raw_kind = str(extra.get("carrier_kind") or "")
-                    if not raw_kind and ":" in archive_key:
-                        raw_kind = archive_key.split(":", 1)[0]
-                    carrier_kind_singular = {
-                        "videos": "video",
-                        "video": "video",
-                        "dynamics": "dynamic",
-                        "dynamic": "dynamic",
-                        "articles": "article",
-                        "article": "article",
-                    }.get(raw_kind, "video" if rtype == 1 else ("article" if rtype == 12 else "dynamic"))
-                    self._try_index(
-                        target,
-                        "comment",
-                        archive_key or f"{carrier_kind_singular}:{rtype}:{oid}",
-                        lambda db: db.upsert_comments(
-                            target_id=target.id,
-                            carrier_kind=carrier_kind_singular,
-                            oid=oid,
-                            rtype=rtype,
-                            carrier_title=title,
-                            source_url=record.url,
-                            bundle=bundle,
-                            up_uid=uid,
-                        ),
-                    )
-                    if archive_key:
-                        self.state.append_namespace_archive(
-                            target.id,
-                            "comments",
-                            archive_key,
-                            meta=_utc_now_iso(),
-                            update_meta=True,
-                        )
-                    self.state.remove_failure(target.id, record.url, item_type="comment")
+                    self._save_comments(target, client, uid, carrier)
                     return "downloaded", ""
 
                 if record.item_type == "article":

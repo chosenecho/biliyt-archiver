@@ -2,14 +2,17 @@
 
 import io
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
 import yt_dlp
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from typer.testing import CliRunner
 
 from biliyt.cli import _configure_utf8_stdio, app
-from biliyt.config import AppConfig, load_config, resolve_target
+from biliyt.config import AppConfig, resolve_target
 from biliyt.downloader import SyncEngine
 from biliyt.state import StateStore, SyncLockError
 
@@ -39,16 +42,39 @@ class _FakeYDL:
             raise yt_dlp.utils.DownloadError("simulated network error")
 
         archive = self.opts.get("download_archive")
-        if archive:
-            arch_path = Path(archive)
-            arch_path.parent.mkdir(parents=True, exist_ok=True)
+        if archive is not None:
             vid = url.rsplit("/", 1)[-1].replace("watch?v=", "")
-            with arch_path.open("a", encoding="utf-8") as fh:
-                fh.write(f"mock {vid}\n")
+            if isinstance(archive, set):
+                archive.add(f"mock {vid}")
+            else:  # The benchmark also runs against the file-based baseline.
+                with Path(archive).open("a", encoding="utf-8") as fh:
+                    fh.write(f"mock {vid}\n")
 
         for hook in self.opts.get("progress_hooks", []):
             hook({"status": "finished", "filename": "demo.mp4"})
         return 0
+
+
+def test_real_yt_dlp_archive_on_partial_failure(tmp_path: Path) -> None:
+    cfg = AppConfig(targets=[{"id": "b", "source": "42"}])
+    t = resolve_target(cfg, cfg.targets[0], tmp_path)
+    store = StateStore(t.state_dir)
+    store.append_archive_entries(t.id, ["bilibili BV1_p1"])
+
+    class LocalYDL(yt_dlp.YoutubeDL):
+        def download(self, urls):
+            assert self.in_download_archive({"id": "BV1_p1", "ie_key": "Bilibili"})
+            for part in (3, 2, 3):
+                self.record_download_archive({"id": f"BV1_p{part}", "ie_key": "Bilibili"})
+            raise yt_dlp.utils.DownloadError("later part failed")
+
+    engine = SyncEngine(store, ydl_factory=lambda opts: LocalYDL(
+        {"download_archive": opts["download_archive"], "quiet": True}, auto_init=False,
+    ))
+    outcome, _ = engine._download_single(t, "demo", video_id="BV1")
+    assert outcome == "failed"
+    assert store.archive_path(t.id).read_text().splitlines() == ["bilibili BV1_p1", "bilibili BV1_p3", "bilibili BV1_p2"]
+    assert store.load_failed()[0].video_id == "BV1"
 
 
 def test_sync_and_retry_failed_flow(tmp_path: Path) -> None:
@@ -189,7 +215,15 @@ def test_sync_concurrent_downloads(tmp_path: Path) -> None:
     assert (tmp_path / "tmp").is_dir()
 
 
-def test_sync_falls_back_without_subtitles_on_subtitle_429(tmp_path: Path) -> None:
+@settings(max_examples=6, deadline=None)
+@example(429, "zh-Hans")
+@given(st.sampled_from([403, 404, 429, 500]), st.sampled_from(["zh-Hans", "en", "fr"]))
+def test_sync_falls_back_without_subtitles_on_subtitle_429(code, language):
+    with TemporaryDirectory() as tmp:
+        _subtitle_failure(Path(tmp), code, language)
+
+
+def _subtitle_failure(tmp_path: Path, code: int, language: str) -> None:
     cfg = AppConfig.model_validate(
         {
             "media": {"embed_subtitles": True},
@@ -210,7 +244,7 @@ def test_sync_falls_back_without_subtitles_on_subtitle_429(tmp_path: Path) -> No
             seen_opts.append(dict(self.opts))
             if self.opts.get("writesubtitles"):
                 raise yt_dlp.utils.DownloadError(
-                    "ERROR: Unable to download video subtitles for 'zh-Hans': HTTP Error 429: Too Many Requests"
+                    f"ERROR: Unable to download video subtitles for '{language}': HTTP Error {code}: Too Many Requests"
                 )
             return super().download(urls)
 
@@ -232,7 +266,7 @@ def test_sync_falls_back_without_subtitles_on_subtitle_429(tmp_path: Path) -> No
         pp.get("key") not in {"FFmpegSubtitlesConvertor", "FFmpegEmbedSubtitle"}
         for pp in seen_opts[1].get("postprocessors", [])
     )
-    assert any("429" in warning for warning in warnings)
+    assert any(str(code) in warning for warning in warnings)
     assert state.load_failed("yt_sub429") == []
 
 
@@ -384,7 +418,15 @@ def test_concurrent_download_merges_archive_cleanly_and_sync_lock(tmp_path: Path
         assert state.lock_file.exists()
 
 
-def test_final_paths_index_custom_template_and_multipart(tmp_path: Path) -> None:
+@settings(max_examples=6, deadline=None)
+@example("part", 2)
+@given(st.sampled_from(["part", "中文 [标题]", "episode.1"]), st.integers(1, 4))
+def test_final_paths_index_custom_template_and_multipart(stem, parts):
+    with TemporaryDirectory() as tmp:
+        _moved_parts(Path(tmp), stem, parts)
+
+
+def _moved_parts(tmp_path: Path, stem: str, parts: int) -> None:
     import json
 
     from biliyt.db import ArchiveDB
@@ -406,11 +448,11 @@ def test_final_paths_index_custom_template_and_multipart(tmp_path: Path) -> None
             super().download(urls)
             final = target.download_dir / "videos"
             final.mkdir(parents=True, exist_ok=True)
-            for part in (1, 2):
+            for part in range(1, parts + 1):
                 item_id = f"BVdemo_p{part}"
-                media = final / f"part {part}.mkv"
-                metadata = final / f"part {part}.info.json"
-                sub = final / f"part {part}.zh-Hans.srt"
+                media = final / f"{stem} {part}.mkv"
+                metadata = final / f"{stem} {part}.info.json"
+                sub = final / f"{stem} {part}.zh-Hans.srt"
                 media.write_bytes(b"media")
                 metadata.write_text(json.dumps({"id": item_id, "title": f"Part {part}"}), encoding="utf-8")
                 sub.write_text("1\n00:00:01,000 --> 00:00:02,000\n测试字幕\n", encoding="utf-8")
@@ -426,5 +468,5 @@ def test_final_paths_index_custom_template_and_multipart(tmp_path: Path) -> None
     summary = engine.sync_target(target)
     assert summary.downloaded == 1
     with ArchiveDB(target.state_dir / "biliyt.db") as db:
-        assert db.stats()["counts"]["videos"] == 2
-        assert db.search("测试字幕")
+        assert db.stats()["counts"]["videos"] == parts
+        assert {hit.item_id for hit in db.search("测试字幕")} == {f"BVdemo_p{i}" for i in range(1, parts + 1)}

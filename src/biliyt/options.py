@@ -138,6 +138,10 @@ def evaluate_video_filters(
         if view_count < filters.min_views:
             return f"播放量低于门槛 ({int(view_count)} < {filters.min_views})"
 
+    # Flat listings can omit tags. Defer positive keyword requirements until download.
+    if not filters.exclude_keywords and (incomplete or not filters.include_keywords):
+        return None
+
     title = str(info.get("title") or "")
     tags = info.get("tags") or []
     searchable = f"{title} {' '.join(str(t) for t in tags)}".lower()
@@ -147,16 +151,9 @@ def evaluate_video_filters(
             if kw.strip() and kw.strip().lower() in searchable:
                 return f"命中排除关键词: {kw}"
 
-    if filters.include_keywords:
-        has_match = any(kw.strip().lower() in searchable for kw in filters.include_keywords if kw.strip())
-        if not has_match:
-            # In incomplete/flat listings tags may be missing; defer rejection until full info is fetched
-            if not incomplete or not tags:
-                if not incomplete:
-                    return f"未命中包含关键词: {', '.join(filters.include_keywords)}"
-                # If title alone already doesn't match and we're in probe, only reject when tags won't help?
-                # Wait: keep incomplete lenient so full metadata tags still have a chance to match.
-                return None
+    if filters.include_keywords and not incomplete:
+        if not any(kw.strip().lower() in searchable for kw in filters.include_keywords if kw.strip()):
+            return f"未命中包含关键词: {', '.join(filters.include_keywords)}"
 
     return None
 

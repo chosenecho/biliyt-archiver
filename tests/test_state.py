@@ -3,7 +3,38 @@
 from pathlib import Path
 from uuid import UUID
 
+import pytest
+
 from biliyt.state import RunReport, StateStore, TargetRunSummary
+
+
+@pytest.mark.parametrize("initial", [b"", b"mock A", b"mock A\n", b"mock A\r\n"])
+def test_archive_append_keeps_records_separate(tmp_path: Path, initial: bytes) -> None:
+    store = StateStore(tmp_path)
+    path = store.archive_path("a")
+    path.write_bytes(initial)
+
+    store.append_archive_entries("a", ["mock B"])
+    store.append_archive_entries("a", ["mock C"])
+
+    expected = initial.decode().splitlines() + ["mock B", "mock C"]
+    assert path.read_text(encoding="utf-8").splitlines() == expected
+    assert store.read_archive_entries("a") == set(expected)
+    assert StateStore(tmp_path).read_archive_entries("a") == set(expected)
+
+
+def test_archive_refreshes_from_disk_and_returns_independent_sets(tmp_path: Path) -> None:
+    store = StateStore(tmp_path)
+    store.append_archive_entries("a", ["mock x", "mock x"])
+    store.read_archive_entries("a").clear()
+    assert store.read_archive_entries("a") == {"mock x"}
+    assert store.read_archive_entries("b") == set()
+    StateStore(tmp_path).append_archive_entries("a", ["mock y"])
+    assert store.read_archive_video_ids("a") == {"x", "y"}
+    store.archive_path("a").write_text("new\n", encoding="utf-8")
+    assert store.read_archive_video_ids("a") == {"new"}
+    store.archive_path("a").unlink()
+    assert store.read_archive_video_ids("a") == set()
 
 
 def test_archive_and_failed_queue_lifecycle(tmp_path: Path) -> None:

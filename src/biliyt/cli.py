@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import sys
+from collections import Counter
 from contextlib import nullcontext
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -19,9 +20,6 @@ from rich.table import Table
 
 from . import __version__
 from .config import AppConfig, ResolvedTarget, load_config, resolve_target
-from .db import ArchiveDB, rebuild_target_from_disk
-from .doctor import run_environment_checks
-from .downloader import SyncEngine, build_run_report
 from .platform import Platform
 from .state import StateStore, SyncLockError
 
@@ -130,9 +128,14 @@ def init(
 @app.command()
 def check(
     config: Path = typer.Option(Path("config.yaml"), "--config", "-c", help="配置文件路径"),
+    youtube_video: Optional[str] = typer.Option(
+        None, "--youtube-video", help="用首个启用的 YouTube 目标配置联网解析指定视频 ID，不下载媒体"
+    ),
 ) -> None:
     """检查运行依赖（yt-dlp / FFmpeg / JS Runtime / curl_cffi）与配置有效性。"""
-    items = run_environment_checks(config.expanduser().resolve())
+    from .doctor import run_environment_checks
+
+    items = run_environment_checks(config.expanduser().resolve(), youtube_video=youtube_video)
     table = Table(title=f"biliyt v{__version__} 环境与配置体检")
     table.add_column("检查项", style="cyan", no_wrap=True)
     table.add_column("状态", no_wrap=True)
@@ -163,6 +166,8 @@ def probe(
     show_items: int = typer.Option(10, "--show", min=0, help="每个目标最多展示前 N 条待下载明细"),
 ) -> None:
     """探查目标用户投稿列表，统计已归档/被过滤/待下载数量（不下载）。"""
+    from .downloader import SyncEngine
+
     try:
         cfg, base_dir, targets = _load_and_select_targets(config, target, platform)
     except Exception as exc:
@@ -264,6 +269,9 @@ def sync(
     retry_failed: bool = typer.Option(False, "--retry-failed", help="仅重试 state/failed.jsonl 中的历史失败条目"),
 ) -> None:
     """增量同步目标用户视频与 B 站全量内容（支持 dry-run、分模块与历史失败重试）。"""
+    from .db import ArchiveDB
+    from .downloader import SyncEngine, build_run_report
+
     try:
         only_modules = _parse_only_modules(only)
         cfg, base_dir, targets = _load_and_select_targets(
@@ -465,12 +473,13 @@ def status(
     table.add_column("失败", justify="right", style="red", no_wrap=True)
     table.add_column("输出目录", style="dim")
 
+    failures = Counter(r.target_id for r in state.load_failed())
     for t in targets:
         archived_n = len(state.read_archive_entries(t.id))
         dyn_n = state.count_namespace_archive(t.id, "dynamics")
         art_n = state.count_namespace_archive(t.id, "articles")
         cmt_n = state.count_namespace_archive(t.id, "comments")
-        failed_n = len(state.load_failed(t.id))
+        failed_n = failures[t.id]
         table.add_row(
             t.id,
             t.platform.value,
@@ -505,6 +514,8 @@ def db_stats(
     config: Path = typer.Option(Path("config.yaml"), "--config", "-c", help="配置文件路径"),
 ) -> None:
     """查看 SQLite 归档数据库体积与各表统计行数。"""
+    from .db import ArchiveDB
+
     try:
         _, _, state_dir = _resolve_state_dir(config)
     except Exception as exc:
@@ -550,6 +561,8 @@ def db_rebuild(
     reset: bool = typer.Option(False, "--reset", help="清空并重建全库（不可与 --target 同用）"),
 ) -> None:
     """从 downloads/ 现存本地文件离线重建 SQLite 搜索索引数据库。"""
+    from .db import ArchiveDB, rebuild_target_from_disk
+
     if reset and target:
         console.print("[red]参数错误: --reset 为全库重建，不可与 --target 同用。[/red]")
         raise typer.Exit(code=1)
@@ -629,6 +642,8 @@ def search(
     limit: int = typer.Option(20, "--limit", "-n", min=1, max=200, help="最多返回条数"),
 ) -> None:
     """在本地 SQLite 归档库中跨视频、字幕、动态、专栏与评论全文检索。"""
+    from .db import ArchiveDB
+
     try:
         _, _, state_dir = _resolve_state_dir(config)
     except Exception as exc:

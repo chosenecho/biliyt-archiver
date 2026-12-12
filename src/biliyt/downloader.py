@@ -6,7 +6,6 @@ import json
 import random
 import threading
 import time
-import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -17,7 +16,6 @@ import yt_dlp
 from yt_dlp.postprocessor.common import PostProcessor
 
 from .bilibili.archiver import BilibiliArchiver, ExtendedProbeSummary
-from .bilibili.client import BilibiliAuthError, BilibiliRiskControlError
 from .config import ResolvedTarget
 from .options import build_daterange, build_download_opts, build_probe_opts, evaluate_video_filters
 from .platform import Platform
@@ -58,28 +56,16 @@ class ProbeResult:
 class _CaptureLogger:
     """Capture yt-dlp log messages so errors can be surfaced cleanly and persisted."""
 
-    def __init__(self, on_message: Callable[[str, str], None] | None = None) -> None:
-        self.warnings: list[str] = []
+    def __init__(self) -> None:
         self.errors: list[str] = []
-        self._on_message = on_message
 
     def debug(self, msg: str) -> None:
-        if msg.startswith("[debug]"):
-            return
+        pass
 
-    def info(self, msg: str) -> None:
-        if self._on_message:
-            self._on_message("info", msg)
-
-    def warning(self, msg: str) -> None:
-        self.warnings.append(msg)
-        if self._on_message:
-            self._on_message("warning", msg)
+    info = warning = debug
 
     def error(self, msg: str) -> None:
         self.errors.append(msg)
-        if self._on_message:
-            self._on_message("error", msg)
 
 
 def _entry_url(entry: dict[str, Any], platform: Platform, fallback_url: str) -> str:
@@ -98,24 +84,17 @@ def _entry_url(entry: dict[str, Any], platform: Platform, fallback_url: str) -> 
     return fallback_url
 
 
-def _matches_archive(
-    video_id: str | None,
-    archived_ids: set[str],
-    *,
-    expected_parts: int | None = None,
-) -> bool:
-    if not video_id:
-        return False
-    if video_id in archived_ids:
-        return True
-    # Bilibili multi-part entries can be stored as `<bvid>_p1`, `<bvid>_p2`, ...
-    prefix = f"{video_id}_"
-    matched_parts = [aid for aid in archived_ids if aid.startswith(prefix)]
-    if not matched_parts:
-        return False
-    if expected_parts is not None and expected_parts > 1:
-        return len(matched_parts) >= expected_parts
-    return True
+class _DownloadArchive(set[str]):
+    """yt-dlp accepts a set. Track additions in extractor order for the locked merge."""
+
+    def __init__(self, entries: set[str]) -> None:
+        super().__init__(entries)
+        self.added: list[str] = []
+
+    def add(self, entry: str) -> None:
+        if entry not in self:
+            self.added.append(entry)
+            super().add(entry)
 
 
 def _expected_part_count(entry: dict[str, Any]) -> int | None:
@@ -209,6 +188,23 @@ class SyncEngine:
         opts = build_probe_opts(target, limit_override=limit_override, full=full, logger=logger)
         result = ProbeResult(target=target)
         archived_ids = self.state.read_archive_video_ids(target.id)
+        part_counts: dict[str, int] | None = None
+
+        def archived(video_id: str | None, entry: dict[str, Any]) -> bool:
+            nonlocal part_counts
+            if not video_id:
+                return False
+            if video_id in archived_ids:
+                return True
+            if part_counts is None:
+                # Preserve the original prefix rule even when the ID itself contains underscores.
+                part_counts = {}
+                for key in archived_ids:
+                    while "_" in key:
+                        key = key.rsplit("_", 1)[0]
+                        part_counts[key] = part_counts.get(key, 0) + 1
+            return part_counts.get(video_id, 0) >= (_expected_part_count(entry) or 1)
+
         daterange = build_daterange(target.filters)
         early_stop_after = None if full else target.filters.early_stop_after
 
@@ -233,70 +229,23 @@ class SyncEngine:
                     url = _entry_url(entry, target.platform, target.url)
                     duration = entry.get("duration")
                     upload_date = entry.get("upload_date")
-                    expected_parts = _expected_part_count(entry)
 
-                    if _matches_archive(video_id, archived_ids, expected_parts=expected_parts):
-                        result.entries.append(
-                            ProbeEntry(
-                                url=url,
-                                video_id=video_id,
-                                title=title,
-                                status="archived",
-                                reason="已在归档记录中",
-                                duration=duration,
-                                upload_date=upload_date,
-                            )
-                        )
+                    if archived(video_id, entry):
+                        reason = "已在归档记录中"
+                        status = "archived"
                         consecutive_archived += 1
-                        if early_stop_after is not None and consecutive_archived >= early_stop_after:
-                            result.early_stopped = True
-                            break
-                        continue
+                    else:
+                        consecutive_archived = 0
+                        if daterange is not None and isinstance(upload_date, str) and len(upload_date) == 8 and upload_date not in daterange:
+                            reason = f"发布日期不在范围内 ({upload_date})"
+                        else:
+                            reason = evaluate_video_filters(entry, target.filters, target.platform, incomplete=True) or ""
+                        status = "filtered" if reason else "pending"
 
-                    consecutive_archived = 0
-
-                    if daterange is not None and isinstance(upload_date, str) and len(upload_date) == 8:
-                        if upload_date not in daterange:
-                            result.entries.append(
-                                ProbeEntry(
-                                    url=url,
-                                    video_id=video_id,
-                                    title=title,
-                                    status="filtered",
-                                    reason=f"发布日期不在范围内 ({upload_date})",
-                                    duration=duration,
-                                    upload_date=upload_date,
-                                )
-                            )
-                            continue
-
-                    skip_reason = evaluate_video_filters(
-                        entry, target.filters, target.platform, incomplete=True
-                    )
-                    if skip_reason:
-                        result.entries.append(
-                            ProbeEntry(
-                                url=url,
-                                video_id=video_id,
-                                title=title,
-                                status="filtered",
-                                reason=skip_reason,
-                                duration=duration,
-                                upload_date=upload_date,
-                            )
-                        )
-                        continue
-
-                    result.entries.append(
-                        ProbeEntry(
-                            url=url,
-                            video_id=video_id,
-                            title=title,
-                            status="pending",
-                            duration=duration,
-                            upload_date=upload_date,
-                        )
-                    )
+                    result.entries.append(ProbeEntry(url, video_id, title, status, reason, duration, upload_date))
+                    if early_stop_after is not None and consecutive_archived >= early_stop_after:
+                        result.early_stopped = True
+                        break
         except Exception as exc:
             result.error = str(exc)
             return result
@@ -316,33 +265,23 @@ class SyncEngine:
         if target.temp_dir is not None:
             target.temp_dir.mkdir(parents=True, exist_ok=True)
 
-        # Use an isolated per-download archive file and merge new lines back under StateStore's lock
-        # so concurrent workers never race on the shared archive text file.
-        self.state.ensure_dirs()
-        base_entries = self.state.read_archive_entries(target.id)
-        temp_archive = self.state.archives_dir / f".tmp_{target.id}_{uuid.uuid4().hex}.txt"
-        if base_entries:
-            temp_archive.write_text("\n".join(sorted(base_entries)) + "\n", encoding="utf-8")
-
-        def _merge_temp_archive() -> list[str]:
-            if not temp_archive.exists():
-                return []
-            new_entries: list[str] = []
-            for line in temp_archive.read_text(encoding="utf-8", errors="ignore").splitlines():
-                stripped = line.strip()
-                if stripped and stripped not in base_entries:
-                    new_entries.append(stripped)
-            if not new_entries:
-                return []
-            return self.state.append_archive_entries(target.id, new_entries)
-
+        archive = _DownloadArchive(self.state.read_archive_entries(target.id))
         downloaded_flag = False
         logger = _CaptureLogger()
         info_files: list[Path] = []
 
-        def collect(ydl: Any) -> None:
-            if hasattr(ydl, "add_post_processor"):
-                ydl.add_post_processor(_CollectInfoJsonPP(info_files.append), when="after_move")
+        def download(options: dict[str, Any]) -> None:
+            with self._ydl_factory(options) as ydl:
+                if hasattr(ydl, "add_post_processor"):
+                    ydl.add_post_processor(_CollectInfoJsonPP(info_files.append), when="after_move")
+                ydl.download([url])
+
+        def failed(message: str) -> tuple[Literal["failed"], str]:
+            self.state.record_failure(
+                target_id=target.id, platform=target.platform.value, url=url,
+                video_id=video_id, title=title, error=message,
+            )
+            return "failed", message
 
         def _progress_hook(data: dict[str, Any]) -> None:
             nonlocal downloaded_flag
@@ -353,85 +292,36 @@ class SyncEngine:
 
         opts = build_download_opts(
             target,
-            archive_path=temp_archive,
+            archive_path=None,
             simulate=False,
             progress_hooks=[_progress_hook],
             logger=logger,
         )
 
+        opts["download_archive"] = archive
         try:
             try:
-                with self._ydl_factory(opts) as ydl:
-                    collect(ydl)
-                    ydl.download([url])
-            except (BilibiliAuthError, BilibiliRiskControlError):
-                raise
+                download(opts)
             except yt_dlp.utils.DownloadError as exc:
-                err_msg = str(exc)
-                if _is_subtitle_download_error(err_msg) and (
+                if not (_is_subtitle_download_error(str(exc)) and (
                     opts.get("writesubtitles") or opts.get("writeautomaticsub")
-                ):
-                    self._emit(
-                        "item_warning",
-                        target_id=target.id,
-                        url=url,
-                        title=title,
-                        message=f"字幕下载失败（将跳过字幕继续下载视频）: {err_msg}",
-                    )
-                    logger.errors.clear()
-                    fallback_opts = _without_subtitles(opts)
-                    try:
-                        with self._ydl_factory(fallback_opts) as ydl:
-                            collect(ydl)
-                            ydl.download([url])
-                    except (BilibiliAuthError, BilibiliRiskControlError):
-                        raise
-                    except (OSError, yt_dlp.utils.YoutubeDLError) as fallback_exc:
-                        _merge_temp_archive()
-                        fb_msg = str(fallback_exc)
-                        self.state.record_failure(
-                            target_id=target.id,
-                            platform=target.platform.value,
-                            url=url,
-                            video_id=video_id,
-                            title=title,
-                            error=fb_msg,
-                        )
-                        return "failed", fb_msg
-                else:
-                    _merge_temp_archive()
-                    self.state.record_failure(
-                        target_id=target.id,
-                        platform=target.platform.value,
-                        url=url,
-                        video_id=video_id,
-                        title=title,
-                        error=err_msg,
-                    )
-                    return "failed", err_msg
-            except (OSError, yt_dlp.utils.YoutubeDLError) as exc:
-                _merge_temp_archive()
-                err_msg = str(exc)
-                self.state.record_failure(
-                    target_id=target.id,
-                    platform=target.platform.value,
-                    url=url,
-                    video_id=video_id,
-                    title=title,
-                    error=err_msg,
+                )):
+                    raise
+                self._emit(
+                    "item_warning", target_id=target.id, url=url, title=title,
+                    message=f"字幕下载失败（将跳过字幕继续下载视频）: {exc}",
                 )
-                return "failed", err_msg
+                logger.errors.clear()
+                download(_without_subtitles(opts))
+        except (OSError, yt_dlp.utils.YoutubeDLError) as exc:
+            # Earlier playlist entries may have succeeded before the error.
+            if archive.added:
+                self.state.append_archive_entries(target.id, archive.added)
+            return failed(str(exc))
 
-            added_entries = _merge_temp_archive()
-        finally:
-            try:
-                if temp_archive.exists():
-                    temp_archive.unlink()
-            except OSError:
-                pass
-
+        added_entries = archive.added and self.state.append_archive_entries(target.id, archive.added)
         if downloaded_flag or bool(added_entries):
-            self.state.remove_failure(target.id, url)
+            self.state.remove_failure(target.id, url, item_type="video")
             try:
                 self._index_downloaded_video(target, video_id, info_files=info_files)
             except Exception as exc:
@@ -441,18 +331,9 @@ class SyncEngine:
         # If yt-dlp exited cleanly without downloading or archiving, it was either
         # skipped by full-metadata filter / daterange or already archived.
         if logger.errors:
-            err_msg = "; ".join(logger.errors)
-            self.state.record_failure(
-                target_id=target.id,
-                platform=target.platform.value,
-                url=url,
-                video_id=video_id,
-                title=title,
-                error=err_msg,
-            )
-            return "failed", err_msg
+            return failed("; ".join(logger.errors))
 
-        self.state.remove_failure(target.id, url)
+        self.state.remove_failure(target.id, url, item_type="video")
         return "filtered", "被过滤条件或日期区间跳过"
 
     def _index_downloaded_video(
@@ -548,10 +429,24 @@ class SyncEngine:
 
                 if not dry_run and candidates:
                     workers = min(max(1, target.rate_limit.concurrency), len(candidates))
-                    if workers == 1:
-                        for idx, item in enumerate(candidates, start=1):
-                            if max_dl is not None and v_downloaded >= max_dl:
-                                break
+                    queue_lock = threading.Lock()
+                    next_pos = 0
+                    in_flight = 0
+
+                    def _worker(worker_idx: int) -> None:
+                        nonlocal next_pos, in_flight, v_downloaded, v_filtered, v_archived, v_failed
+                        if worker_idx > 0:
+                            self._sleeper(worker_idx * 0.5)
+                        while True:
+                            with queue_lock:
+                                if next_pos >= len(candidates):
+                                    return
+                                if max_dl is not None and (v_downloaded + in_flight) >= max_dl:
+                                    return
+                                idx = next_pos + 1
+                                item = candidates[next_pos]
+                                next_pos += 1
+                                in_flight += 1
 
                             self._emit(
                                 "item_start",
@@ -560,21 +455,32 @@ class SyncEngine:
                                 total=len(candidates),
                                 item=item,
                             )
-                            outcome, detail = self._download_single(
-                                target,
-                                item.url,
-                                video_id=item.video_id,
-                                title=item.title,
-                            )
-                            if outcome == "downloaded":
-                                v_downloaded += 1
-                            elif outcome == "filtered":
-                                v_filtered += 1
-                            elif outcome == "archived":
-                                v_archived += 1
-                            else:
-                                v_failed += 1
-                                summary.errors.append(f"{item.title}: {detail}")
+                            try:
+                                outcome, detail = self._download_single(
+                                    target,
+                                    item.url,
+                                    video_id=item.video_id,
+                                    title=item.title,
+                                )
+                            except BaseException:
+                                with queue_lock:
+                                    in_flight -= 1
+                                raise
+
+                            with queue_lock:
+                                in_flight -= 1
+                                if outcome == "downloaded":
+                                    v_downloaded += 1
+                                elif outcome == "filtered":
+                                    v_filtered += 1
+                                elif outcome == "archived":
+                                    v_archived += 1
+                                else:
+                                    v_failed += 1
+                                    summary.errors.append(f"{item.title}: {detail}")
+                                has_more = next_pos < len(candidates) and (
+                                    max_dl is None or (v_downloaded + in_flight) < max_dl
+                                )
 
                             self._emit(
                                 "item_done",
@@ -586,76 +492,12 @@ class SyncEngine:
                                 detail=detail,
                             )
 
-                            has_more = idx < len(candidates) and (max_dl is None or v_downloaded < max_dl)
                             if has_more and outcome in {"downloaded", "failed"}:
                                 self._sleep_between_items(target)
+
+                    if workers == 1:
+                        _worker(0)
                     else:
-                        queue_lock = threading.Lock()
-                        next_pos = 0
-                        in_flight = 0
-
-                        def _worker(worker_idx: int) -> None:
-                            nonlocal next_pos, in_flight, v_downloaded, v_filtered, v_archived, v_failed
-                            if worker_idx > 0:
-                                self._sleeper(worker_idx * 0.5)
-                            while True:
-                                with queue_lock:
-                                    if next_pos >= len(candidates):
-                                        return
-                                    if max_dl is not None and (v_downloaded + in_flight) >= max_dl:
-                                        return
-                                    idx = next_pos + 1
-                                    item = candidates[next_pos]
-                                    next_pos += 1
-                                    in_flight += 1
-
-                                self._emit(
-                                    "item_start",
-                                    target=target,
-                                    index=idx,
-                                    total=len(candidates),
-                                    item=item,
-                                )
-                                try:
-                                    outcome, detail = self._download_single(
-                                        target,
-                                        item.url,
-                                        video_id=item.video_id,
-                                        title=item.title,
-                                    )
-                                except BaseException:
-                                    with queue_lock:
-                                        in_flight -= 1
-                                    raise
-
-                                with queue_lock:
-                                    in_flight -= 1
-                                    if outcome == "downloaded":
-                                        v_downloaded += 1
-                                    elif outcome == "filtered":
-                                        v_filtered += 1
-                                    elif outcome == "archived":
-                                        v_archived += 1
-                                    else:
-                                        v_failed += 1
-                                        summary.errors.append(f"{item.title}: {detail}")
-                                    has_more = next_pos < len(candidates) and (
-                                        max_dl is None or (v_downloaded + in_flight) < max_dl
-                                    )
-
-                                self._emit(
-                                    "item_done",
-                                    target=target,
-                                    index=idx,
-                                    total=len(candidates),
-                                    item=item,
-                                    outcome=outcome,
-                                    detail=detail,
-                                )
-
-                                if has_more and outcome in {"downloaded", "failed"}:
-                                    self._sleep_between_items(target)
-
                         with ThreadPoolExecutor(max_workers=workers) as pool:
                             futures = [pool.submit(_worker, wi) for wi in range(workers)]
                             for fut in futures:
