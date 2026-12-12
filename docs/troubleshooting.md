@@ -26,6 +26,14 @@ B 站对未登录请求限制画质，且 1080P 高码率 / 4K / HDR / 杜比需
 - **排查**：运行 `biliyt check`，确认 `yt-dlp-ejs` 与 `JS Runtime` 均为 `OK`。
 - `biliyt` 在 `platforms.youtube.js_runtime: "auto"` 下会自动检测 Deno 或 Node.js 并注入，无需手动传 `--js-runtimes`。
 
+### 可以列出投稿，但下载提示 `Requested format is not available`？
+
+先在配置中启用 YouTube 目标，再用 `biliyt check --youtube-video VIDEO_ID` 检查一条你能正常观看的视频。把 `VIDEO_ID` 替换为观看链接中 `v=` 后的 11 位 ID。
+
+该检查使用首个启用的 YouTube 目标的代理、登录配置、JS 运行时和画质设置，忽略日期与投稿过滤条件。它会联网解析格式，不下载媒体或写入归档。仅有预览图、缺少音轨或解析失败时，命令以非零状态退出。解析成功仍不能保证媒体分片都能下载。
+
+若只返回预览图，请检查 JS 运行时并同步项目锁定的依赖（源码安装运行 `uv sync --locked`），随后重试。默认的 `biliyt check` 不请求 YouTube 视频。
+
 ### Q2：报错 `Sign in to confirm you're not a bot` 或 `HTTP Error 403`？
 通常由代理出口 IP 声誉较差（如常见机房 IP）或高频访问引起。
 - **解决**：

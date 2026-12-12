@@ -128,11 +128,14 @@ def init(
 @app.command()
 def check(
     config: Path = typer.Option(Path("config.yaml"), "--config", "-c", help="配置文件路径"),
+    youtube_video: Optional[str] = typer.Option(
+        None, "--youtube-video", help="用首个启用的 YouTube 目标配置联网解析指定视频 ID，不下载媒体"
+    ),
 ) -> None:
     """检查运行依赖（yt-dlp / FFmpeg / JS Runtime / curl_cffi）与配置有效性。"""
     from .doctor import run_environment_checks
 
-    items = run_environment_checks(config.expanduser().resolve())
+    items = run_environment_checks(config.expanduser().resolve(), youtube_video=youtube_video)
     table = Table(title=f"biliyt v{__version__} 环境与配置体检")
     table.add_column("检查项", style="cyan", no_wrap=True)
     table.add_column("状态", no_wrap=True)

@@ -51,7 +51,7 @@ biliyt search "关键词" -k subtitle,article   # 4) 离线全文检索
 | 命令 | 说明 | 常用参数 |
 | :--- | :--- | :--- |
 | `biliyt init` | 生成 `config.yaml` 与 `cookies/` 目录 | `-c/--config`, `-f/--force` |
-| `biliyt check` | 检查依赖、JS Runtime、配置语法、代理连通性与 Cookie | `-c/--config` |
+| `biliyt check` | 检查依赖、配置、代理与 Cookie 文件，可选联网解析 YouTube 音视频流 | `-c/--config`, `--youtube-video VIDEO_ID` |
 | `biliyt probe` | 探查投稿列表与 B 站扩展内容（不下载） | `-c/--config`, `-t/--target`, `-p/--platform`, `-n/--limit`, `--show` |
 | `biliyt sync` | 增量视频同步、B 站扩展归档或失败重试 | `-c/--config`, `-t/--target`, `-p/--platform`, `-n/--limit`, `--only`, `--full`, `--refresh-comments`, `--dry-run`, `--retry-failed` |
 | `biliyt status` | 汇总各目标归档数、失败队列与最近运行摘要 | `-c/--config` |
