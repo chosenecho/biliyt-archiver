@@ -263,7 +263,7 @@ def sync(
         "--only",
         help="仅运行指定模块，逗号分隔（profile,videos,dynamics,articles,favorites,comments）",
     ),
-    full: bool = typer.Option(False, "--full", help="全量回溯模式：忽略扫描上限与增量早停（可配合 --limit 分批补齐）"),
+    full: bool = typer.Option(False, "--full", help="全量回溯并补齐已选的缺失文件（可用 --limit 分批）"),
     refresh_comments: bool = typer.Option(False, "--refresh-comments", help="强制刷新已归档条目的精选评论"),
     dry_run: bool = typer.Option(False, "--dry-run", help="演练模式：只列出将要下载的条目，不实际下载"),
     retry_failed: bool = typer.Option(False, "--retry-failed", help="仅重试 state/failed.jsonl 中的历史失败条目"),
@@ -300,8 +300,8 @@ def sync(
                 f"过滤跳过 {probe_res.filtered_count} | 待下载 [green]{len(probe_res.pending)}[/green]"
             )
             if dry_run and probe_res.pending:
-                for idx, entry in enumerate(probe_res.pending, start=1):
-                    console.print(f"    [dim][dry-run {idx}][/dim] {entry.title} ({entry.url})")
+                for idx, entry in enumerate(probe_res.pending[:payload["max_downloads"]], start=1):
+                    console.print(f"    [dim][dry-run {idx}][/dim] {rich_escape(entry.title)} ({entry.url}) {rich_escape(entry.reason)}")
         elif event == "item_start":
             item = payload["item"]
             console.print(
@@ -329,6 +329,8 @@ def sync(
             outcome = payload["outcome"]
             if outcome == "downloaded":
                 console.print("      [green]✓ 重试成功，已移出失败队列[/green]")
+            elif outcome == "filtered":
+                console.print(f"      [yellow]- 跳过: {rich_escape(payload['detail'])}[/yellow]")
             else:
                 console.print(f"      [red]✗ 重试仍失败: {payload['detail']}[/red]")
         elif event == "target_error":
@@ -677,6 +679,7 @@ def search(
     table.add_column("日期", no_wrap=True)
     table.add_column("标题 / 来源", style="bold")
     table.add_column("命中片段")
+    table.add_column("本地文件", style="cyan")
     table.add_column("链接", style="dim")
 
     for h in hits:
@@ -685,6 +688,7 @@ def search(
             h.published_at[:10],
             rich_escape(h.title),
             rich_escape(h.snippet),
+            rich_escape(f"{h.target_id} / {h.local_path}" if h.local_path else ""),
             rich_escape(h.source_url),
         )
 

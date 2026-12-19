@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        提交前请先阅读 [常见问题与运维排查](https://github.com/chosenecho/biliyt-archiver/blob/main/docs/troubleshooting.md)，并尝试升级 `yt-dlp` 到最新版本。
+        提交前请先阅读 [常见问题与运维排查](https://github.com/chosenecho/biliyt-archiver/blob/main/README.md#故障排查)，并尝试升级 `yt-dlp` 到最新版本。
         **隐私提醒**：请务必删除日志中的 `SESSDATA`、`bili_jct`、完整 `cookies.txt` 内容及代理账密。
 
   - type: dropdown

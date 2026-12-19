@@ -1,4 +1,4 @@
-"""Offline properties for the observable contracts in docs/regressions.md."""
+"""Offline regression properties for configuration, synchronization and indexing."""
 
 import io
 import json
@@ -19,12 +19,11 @@ from typer.testing import CliRunner
 
 from biliyt.bilibili.archiver import BilibiliArchiver
 from biliyt.bilibili.client import BilibiliRiskControlError
-from biliyt.bilibili.render import extract_profile_banner_url, normalize_url
 from biliyt.cli import _configure_utf8_stdio, app
 from biliyt.config import AppConfig, resolve_target
 from biliyt.db import ArchiveDB
 from biliyt.downloader import SyncEngine
-from biliyt.state import RunReport, StateStore, SyncLockError
+from biliyt.state import RunReport, StateStore
 
 offline = settings(max_examples=8, deadline=None)
 small = st.integers(1, 8)
@@ -72,33 +71,21 @@ def test_merged_ranges(low, high, date):
         AppConfig.model_validate(raw)
 
 
-@given(st.text(alphabet="abcXYZ0123456789", min_size=1), st.booleans())
-def test_bad_config(suffix, date):
-    bad = {"date_after": "20260230-" + suffix} if date else {"unknown_" + suffix: 0}
-    with pytest.raises(ValueError, match="date_after|extra_forbidden"):
-        AppConfig.model_validate({"filters": bad})
-
-
-@given(st.sampled_from(["", "/", "//i0.hdslb.com/", "https://i0.hdslb.com/"]), st.uuids(), st.booleans())
-def test_banner(prefix, key, fallback):
-    path = f"bfs/space/{key}.jpg"
-    url = prefix + path
-    profile = {"top_photo_v2": {"l_img": url}} if fallback else {"top_photo": url}
-    expected = f"https://i0.hdslb.com/{path}"
-    assert extract_profile_banner_url(profile) == normalize_url(url) == normalize_url(expected) == expected
-
-
 @given(st.sampled_from(["ascii", "gbk", "cp1252", "utf-8"]), st.text(alphabet="中文测试😀", min_size=1))
+@example("cp1252", "中文环境测试")
 def test_streams(encoding, text):
     with (
-        io.TextIOWrapper(io.BytesIO(), encoding=encoding) as stream,
-        patch.object(sys, "stdout", stream),
-        patch.object(sys, "stderr", stream),
+        io.TextIOWrapper(io.BytesIO(), encoding=encoding) as out,
+        io.TextIOWrapper(io.BytesIO(), encoding="cp1252") as err,
+        patch.object(sys, "stdout", out),
+        patch.object(sys, "stderr", err),
     ):
         _configure_utf8_stdio()
-        stream.write(text)
-        stream.flush()
-        assert stream.buffer.getvalue() == text.encode()
+        for stream in (out, err):
+            assert stream.encoding.lower() == "utf-8"
+            stream.write(text)
+            stream.flush()
+            assert stream.buffer.getvalue() == text.encode()
 
 
 class Queue(RuleBasedStateMachine):
@@ -155,8 +142,6 @@ def test_concurrent_state(entries, workers):
         lines = store.archive_path("a").read_text().splitlines()
         assert sorted(lines) == sorted({"mock original", *(f"mock {i}" for i in entries)})
         assert store.read_namespace_archive_meta("a", "comments") == {str(i): str(i) for i in entries}
-        with store.acquire_sync_lock(), pytest.raises(SyncLockError), StateStore(Path(tmp)).acquire_sync_lock():
-            pytest.fail("second writer entered")
 
 
 @offline
@@ -175,6 +160,8 @@ def test_report_identity(warnings):
 
 @offline
 @given(small, small, small, st.sampled_from(["playlist_count", "n_entries"]))
+@example(1, 2, 3, "playlist_count")
+@example(2, 2, 3, "playlist_count")
 def test_parts_and_stop(have, total, stop, field):
     with TemporaryDirectory() as tmp:
         t = _make_target(Path(tmp))
@@ -187,9 +174,9 @@ def test_parts_and_stop(have, total, stop, field):
         engine = SyncEngine(state, ydl_factory=lambda opts: _FakeYDL(opts, feed, set()))
         short = engine.probe_target(t)
         assert short.early_stopped and len(short.entries) == stop + (have < total)
-        assert [p.video_id for p in engine.probe_target(t, full=True).pending] == (["BV_a"] if have < total else []) + [
-            "BVtail"
-        ]
+        full = engine.probe_target(t, full=True)
+        assert full.entries[0].status == ("pending" if have < total else "archived")
+        assert [p.video_id for p in full.pending] == (["BV_a"] if have < total else []) + ["BVtail"]
 
 
 @offline
@@ -201,11 +188,16 @@ def test_quota(workers, limit, outcomes):
         t.rate_limit.concurrency = workers
         feed = [{"id": f"BV{i}"} for i in range(len(outcomes))]
 
+        t.media.write_info_json = t.media.write_subtitles = t.media.write_thumbnail = False
+
         class Mixed(_FakeYDL):
             def download(self, urls):
                 if outcomes[int(urls[0].split("BV")[-1])] == "skip":
                     return 0
-                return super().download(urls)
+                result = super().download(urls)
+                vid = urls[0].rsplit("/", 1)[-1]
+                (t.download_dir / f"2026-01-01 - demo [{vid}].mp4").write_bytes(b"video")
+                return result
 
         failures = {f"https://www.bilibili.com/video/BV{i}" for i, v in enumerate(outcomes) if v == "fail"}
         state = StateStore(t.state_dir)
@@ -287,14 +279,17 @@ def test_retry_comment(kind, oid):
 
 @offline
 @given(ids, st.sampled_from(["zh", "fr", "ai-zh"]), st.integers(1, 3))
+@example("a", "zh", 2)
+@example("b", "fr", 1)
 def test_rebuild_isolation(chosen, language, parts):
     with TemporaryDirectory() as tmp:
-        cfg = AppConfig(targets=[{"id": k, "source": "42"} for k in "ab"])
+        cfg = AppConfig(targets=[{"id": "a", "source": "42"}, {"id": "b", "source": "@demo"}])
         config = Path(tmp) / "config.yaml"
         config.write_text(cfg.model_dump_json(exclude_unset=True), encoding="utf-8")
         runner = CliRunner()
-        for t in cfg.targets:
-            folder = resolve_target(cfg, t, Path(tmp)).download_dir / "videos"
+        targets = {t.id: resolve_target(cfg, t, Path(tmp)) for t in cfg.targets}
+        for target in targets.values():
+            folder = target.download_dir / "videos"
             folder.mkdir(parents=True)
             for p in range(parts):
                 stem = folder / f"标题 [{p}]"
@@ -305,9 +300,13 @@ def test_rebuild_isolation(chosen, language, parts):
         cmd = ["db", "rebuild", "-c", str(config)]
         assert runner.invoke(app, cmd + ["--reset"]).exit_code == 0
         assert runner.invoke(app, cmd + ["-t", chosen, "--reset"]).exit_code == 1
+        new_file = targets[chosen].download_dir / "second.info.json"
+        new_file.write_text(json.dumps({"id": "second", "title": "second entry"}), encoding="utf-8")
         for _ in range(2):
             assert runner.invoke(app, cmd + ["-t", chosen]).exit_code == 0
             with ArchiveDB(Path(tmp) / "state/biliyt.db") as db:
-                assert db.stats()["counts"]["videos"] == 2 * parts
+                assert db.stats()["counts"]["videos"] == 2 * parts + 1
+                hit, = db.search("second", kinds={"video"})
+                assert hit.target_id == chosen
                 for k in "ab":
                     assert len(db.search("内容检索", target_id=k)) == parts

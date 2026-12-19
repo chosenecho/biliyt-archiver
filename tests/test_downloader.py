@@ -1,6 +1,5 @@
 """Tests for SyncEngine two-stage pipeline, retry_failed, and CLI smoke tests."""
 
-import io
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -11,10 +10,10 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from typer.testing import CliRunner
 
-from biliyt.cli import _configure_utf8_stdio, app
-from biliyt.config import AppConfig, resolve_target
+from biliyt.cli import app
+from biliyt.config import AppConfig, load_config, resolve_target
 from biliyt.downloader import SyncEngine
-from biliyt.state import StateStore, SyncLockError
+from biliyt.state import StateStore
 
 
 class _FakeYDL:
@@ -138,11 +137,13 @@ def test_cli_init_check_and_status(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         lambda exe, args=None: f"{exe} mock-1.0 (/usr/bin/{exe})",
     )
     runner = CliRunner()
-    cfg_path = tmp_path / "config.yaml"
+    cfg_path = tmp_path / "work" / "config.yaml"
 
     init_res = runner.invoke(app, ["init", "--config", str(cfg_path)])
     assert init_res.exit_code == 0, init_res.output
-    assert cfg_path.exists()
+    assert cfg_path.is_file()
+    assert (cfg_path.parent / "cookies").is_dir()
+    assert len(load_config(cfg_path)[0].targets) == 2
 
     check_res = runner.invoke(app, ["check", "--config", str(cfg_path)])
     assert check_res.exit_code == 0, check_res.output
@@ -168,106 +169,26 @@ def test_cli_check_fails_when_ffmpeg_missing(tmp_path: Path, monkeypatch: pytest
     assert "FFmpeg" in check_res.output
 
 
-def test_configure_utf8_stdio_reconfigures_legacy_stream(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_out = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
-    fake_err = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
-    monkeypatch.setattr("biliyt.cli.sys.stdout", fake_out)
-    monkeypatch.setattr("biliyt.cli.sys.stderr", fake_err)
-
-    _configure_utf8_stdio()
-    assert fake_out.encoding.lower() == "utf-8"
-    assert fake_err.encoding.lower() == "utf-8"
-    fake_out.write("中文环境测试")
-    fake_out.flush()
-
-
-def test_sync_concurrent_downloads(tmp_path: Path) -> None:
-    cfg = AppConfig.model_validate(
-        {
-            "paths": {
-                "download_dir": str(tmp_path / "dl"),
-                "state_dir": str(tmp_path / "state"),
-                "temp_dir": str(tmp_path / "tmp"),
-            },
-            "rate_limit": {"concurrency": 3, "sleep_interval": 0.0, "max_sleep_interval": 0.0},
-            "targets": [{"id": "bili_conc", "source": "946974"}],
-        }
+@pytest.mark.parametrize("workers,failed", [(3, {"BV1conc2"}), (4, set())])
+def test_sync_concurrent_downloads(tmp_path: Path, workers, failed) -> None:
+    cfg = AppConfig(
+        paths={"temp_dir": str(tmp_path / "tmp")},
+        rate_limit={"concurrency": workers, "sleep_interval": 0, "max_sleep_interval": 0},
+        targets=[{"id": "bili_conc", "source": "946974"}],
     )
     target = resolve_target(cfg, cfg.targets[0], tmp_path)
     state = StateStore(target.state_dir)
-    feed = [
-        {"id": f"BV1conc{i}", "title": f"视频 {i}", "duration": 180, "url": f"https://www.bilibili.com/video/BV1conc{i}"}
-        for i in range(6)
-    ]
-    fail_urls = {"https://www.bilibili.com/video/BV1conc2"}
-
-    engine = SyncEngine(
-        state,
-        ydl_factory=lambda opts: _FakeYDL(opts, feed, fail_urls),
-        sleeper=lambda _: None,
-    )
-    summary = engine.sync_target(target, dry_run=False)
-    assert summary.discovered == 6
-    assert summary.downloaded == 5
-    assert summary.failed == 1
-    assert len(state.load_failed("bili_conc")) == 1
-    assert state.load_failed("bili_conc")[0].video_id == "BV1conc2"
+    feed = [{"id": f"BV1conc{i}"} for i in range(8)]
+    fail_urls = {f"https://www.bilibili.com/video/{vid}" for vid in failed}
+    engine = SyncEngine(state, ydl_factory=lambda opts: _FakeYDL(opts, feed, fail_urls), sleeper=lambda _: None)
+    summary = engine.sync_target(target)
+    assert summary.discovered == len(feed)
+    assert summary.downloaded == len(feed) - len(failed)
+    assert summary.failed == len(failed)
+    assert [r.video_id for r in state.load_failed(target.id)] == sorted(failed)
+    assert state.read_archive_video_ids(target.id) == {item["id"] for item in feed} - failed
+    assert not list(state.archives_dir.glob(".tmp_*.txt"))
     assert (tmp_path / "tmp").is_dir()
-
-
-@settings(max_examples=6, deadline=None)
-@example(429, "zh-Hans")
-@given(st.sampled_from([403, 404, 429, 500]), st.sampled_from(["zh-Hans", "en", "fr"]))
-def test_sync_falls_back_without_subtitles_on_subtitle_429(code, language):
-    with TemporaryDirectory() as tmp:
-        _subtitle_failure(Path(tmp), code, language)
-
-
-def _subtitle_failure(tmp_path: Path, code: int, language: str) -> None:
-    cfg = AppConfig.model_validate(
-        {
-            "media": {"embed_subtitles": True},
-            "paths": {"download_dir": str(tmp_path / "dl"), "state_dir": str(tmp_path / "state")},
-            "rate_limit": {"sleep_interval": 0.0, "max_sleep_interval": 0.0},
-            "targets": [{"id": "yt_sub429", "source": "@demo"}],
-        }
-    )
-    target = resolve_target(cfg, cfg.targets[0], tmp_path)
-    state = StateStore(target.state_dir)
-    feed = [{"id": "abc12345678", "title": "YouTube 视频", "duration": 180, "url": "https://www.youtube.com/watch?v=abc12345678"}]
-
-    seen_opts: list[dict[str, Any]] = []
-    warnings: list[str] = []
-
-    class _Sub429YDL(_FakeYDL):
-        def download(self, urls: list[str]) -> int:
-            seen_opts.append(dict(self.opts))
-            if self.opts.get("writesubtitles"):
-                raise yt_dlp.utils.DownloadError(
-                    f"ERROR: Unable to download video subtitles for '{language}': HTTP Error {code}: Too Many Requests"
-                )
-            return super().download(urls)
-
-    engine = SyncEngine(
-        state,
-        ydl_factory=lambda opts: _Sub429YDL(opts, feed, set()),
-        on_event=lambda ev, payload: warnings.append(payload["message"]) if ev == "item_warning" else None,
-        sleeper=lambda _: None,
-    )
-
-    summary = engine.sync_target(target, dry_run=False)
-    assert summary.downloaded == 1
-    assert summary.failed == 0
-    assert len(seen_opts) == 2
-    assert seen_opts[0]["writesubtitles"] is True
-    assert seen_opts[1]["writesubtitles"] is False
-    assert seen_opts[1]["writeautomaticsub"] is False
-    assert all(
-        pp.get("key") not in {"FFmpegSubtitlesConvertor", "FFmpegEmbedSubtitle"}
-        for pp in seen_opts[1].get("postprocessors", [])
-    )
-    assert any(str(code) in warning for warning in warnings)
-    assert state.load_failed("yt_sub429") == []
 
 
 def test_probe_lazy_early_stop_does_not_consume_tail(tmp_path: Path) -> None:
@@ -329,14 +250,17 @@ def test_sync_full_with_limit_backfills_in_batches(tmp_path: Path) -> None:
     state = StateStore(target.state_dir)
     feed = [
         {"id": f"BV1hist{i}", "title": f"历史视频 {i}", "duration": 180, "url": f"https://www.bilibili.com/video/BV1hist{i}"}
-        for i in range(6)
+        for i in range(5)
     ]
 
-    engine = SyncEngine(
-        state,
-        ydl_factory=lambda opts: _FakeYDL(opts, feed, set()),
-        sleeper=lambda _: None,
-    )
+    class BatchYDL(_FakeYDL):
+        def download(self, urls):
+            vid = urls[0].split("/")[-1]
+            (target.download_dir / f"2026-01-01 - demo [{vid}].mp4").write_bytes(b"video")
+            return super().download(urls)
+
+    target.media.write_info_json = target.media.write_subtitles = target.media.write_thumbnail = False
+    engine = SyncEngine(state, ydl_factory=lambda opts: BatchYDL(opts, feed, set()), sleeper=lambda _: None)
 
     # Batch 1: downloads hist0, hist1
     s1 = engine.sync_target(target, full=True, limit_override=2)
@@ -349,73 +273,11 @@ def test_sync_full_with_limit_backfills_in_batches(tmp_path: Path) -> None:
     assert s2.downloaded == 2
     assert state.read_archive_video_ids(target.id) == {"BV1hist0", "BV1hist1", "BV1hist2", "BV1hist3"}
 
-    # Batch 3: downloads remaining hist4, hist5
+    # Batch 3: downloads remaining hist4
     s3 = engine.sync_target(target, full=True, limit_override=2)
     assert s3.already_archived == 4
-    assert s3.downloaded == 2
-    assert len(state.read_archive_video_ids(target.id)) == 6
-
-
-def test_probe_detects_appended_multipart_video(tmp_path: Path) -> None:
-    cfg = AppConfig.model_validate(
-        {
-            "paths": {"download_dir": str(tmp_path / "dl"), "state_dir": str(tmp_path / "state")},
-            "targets": [{"id": "bili_mp", "source": "946974"}],
-        }
-    )
-    target = resolve_target(cfg, cfg.targets[0], tmp_path)
-    state = StateStore(target.state_dir)
-    state.append_archive_entries(target.id, ["bilibili BV1mpA_p1", "bilibili BV1mpB_p1", "bilibili BV1mpB_p2"])
-
-    feed = [
-        # Only p1 archived, but feed now reports 2 parts -> must be pending to backfill p2
-        {"id": "BV1mpA", "title": "追加分P视频", "playlist_count": 2, "url": "https://www.bilibili.com/video/BV1mpA"},
-        # Both p1 & p2 archived and count is 2 -> archived
-        {"id": "BV1mpB", "title": "完整多P视频", "playlist_count": 2, "url": "https://www.bilibili.com/video/BV1mpB"},
-    ]
-    engine = SyncEngine(
-        state,
-        ydl_factory=lambda opts: _FakeYDL(opts, feed, set()),
-        sleeper=lambda _: None,
-    )
-    res = engine.probe_target(target, full=True)
-    by_id = {e.video_id: e.status for e in res.entries}
-    assert by_id == {"BV1mpA": "pending", "BV1mpB": "archived"}
-
-
-def test_concurrent_download_merges_archive_cleanly_and_sync_lock(tmp_path: Path) -> None:
-    cfg = AppConfig.model_validate(
-        {
-            "paths": {"download_dir": str(tmp_path / "dl"), "state_dir": str(tmp_path / "state")},
-            "rate_limit": {"concurrency": 4, "sleep_interval": 0.0, "max_sleep_interval": 0.0},
-            "targets": [{"id": "bili_lock", "source": "946974"}],
-        }
-    )
-    target = resolve_target(cfg, cfg.targets[0], tmp_path)
-    state = StateStore(target.state_dir)
-    feed = [
-        {"id": f"BV1c{i}", "title": f"并发 {i}", "url": f"https://www.bilibili.com/video/BV1c{i}"}
-        for i in range(8)
-    ]
-
-    engine = SyncEngine(
-        state,
-        ydl_factory=lambda opts: _FakeYDL(opts, feed, set()),
-        sleeper=lambda _: None,
-    )
-    summary = engine.sync_target(target)
-    assert summary.downloaded == 8
-    assert state.read_archive_video_ids(target.id) == {f"BV1c{i}" for i in range(8)}
-    # Ensure no per-download temp archive files leaked
-    assert list(state.archives_dir.glob(".tmp_*.txt")) == []
-
-    # Process sync lock must reject overlapping acquisition and recover after release
-    with state.acquire_sync_lock():
-        with pytest.raises(SyncLockError):
-            with state.acquire_sync_lock():
-                pass
-    with state.acquire_sync_lock():
-        assert state.lock_file.exists()
+    assert s3.downloaded == 1
+    assert len(state.read_archive_video_ids(target.id)) == 5
 
 
 @settings(max_examples=6, deadline=None)

@@ -123,7 +123,8 @@ def fixture(root, case, counts):
     if op == "G":
         with ArchiveDB(db_path) as db, db._conn:
             db._conn.executemany(
-                "INSERT INTO search_fts VALUES ('b','video',?,'标题','标题',?,'','')",
+                "INSERT INTO search_fts(target_id,kind,item_id,display_title,title,body,published_at,source_url) "
+                "VALUES ('b','video',?,'标题','标题',?,'','')",
                 ((str(i), "归档搜索 test" if i % 100 == 0 else "内容") for i in range(n)),
             )
 
@@ -142,6 +143,8 @@ def fixture(root, case, counts):
 
     if op.startswith("E"):
         t = _make_target(root)
+        if op == "Ecomments":
+            t.archive.comments.targets = ["videos"]
         client = Mock(wraps=_FakeBilibiliClient())
         client.__enter__ = Mock(return_value=client)
         client.__exit__ = Mock(return_value=False)
@@ -265,7 +268,9 @@ def digest(root, result, parallel):
                     "comments",
                     "search_fts",
                 ):
-                    rows = conn.execute(f"SELECT * FROM {table}").fetchall()
+                    # Compare the shared v1 fields; v2 adds a local display path.
+                    columns = "target_id,kind,item_id,display_title,title,body,published_at,source_url" if table == "search_fts" else "*"
+                    rows = conn.execute(f"SELECT {columns} FROM {table}").fetchall()
                     if parallel and table == "videos":
                         rows = [row[1:] for row in rows]  # AUTOINCREMENT follows worker completion order.
                     h.update(repr(sorted(rows) if parallel else rows).encode())
@@ -342,7 +347,11 @@ def measure(case):
             feed = [{"id": f"BVnew{i}"} for i in range(int(case.split("-")[0][1:]))]
             feed[0]["playlist_count"] = 2
             engine = SyncEngine(state.StateStore(root / "state"), ydl_factory=lambda opts: _FakeYDL(opts, feed, set()))
-            repeat = engine.sync_target(resolve_target(config, config.targets[0], base), only={"videos"}, full=True)
+            # This fixture seeds historical IDs without the corresponding media.
+            # Verify every ID via the ordinary incremental path, disabling early stop.
+            target = resolve_target(config, config.targets[0], base)
+            target.filters.early_stop_after = None
+            repeat = engine.sync_target(target, only={"videos"})
             assert repeat.already_archived == len(feed)
             result.append(asdict(repeat))
         return dict(counters, digest=digest(root, result, case in ("D4", "D8")))

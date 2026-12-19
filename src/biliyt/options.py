@@ -244,7 +244,7 @@ def build_download_opts(
     fmt, sort_order = build_format_options(media)
 
     postprocessors: list[dict[str, Any]] = []
-    if target.platform == Platform.YOUTUBE and media.sponsorblock_remove:
+    if media.write_video and target.platform == Platform.YOUTUBE and media.sponsorblock_remove:
         cats = set(media.sponsorblock_remove)
         postprocessors.append(
             {
@@ -273,7 +273,7 @@ def build_download_opts(
             }
         )
 
-    if target.platform == Platform.YOUTUBE and media.sponsorblock_remove:
+    if media.write_video and target.platform == Platform.YOUTUBE and media.sponsorblock_remove:
         cats = set(media.sponsorblock_remove)
         postprocessors.append(
             {
@@ -286,10 +286,10 @@ def build_download_opts(
             }
         )
 
-    if media.embed_subtitles and media.write_subtitles:
+    if media.write_video and media.embed_subtitles and media.write_subtitles:
         postprocessors.append({"key": "FFmpegEmbedSubtitle"})
 
-    if media.embed_metadata or media.embed_chapters:
+    if media.write_video and (media.embed_metadata or media.embed_chapters):
         postprocessors.append(
             {
                 "key": "FFmpegMetadata",
@@ -299,10 +299,13 @@ def build_download_opts(
             }
         )
 
-    if media.embed_thumbnail and media.write_thumbnail:
+    if media.write_video and media.embed_thumbnail and media.write_thumbnail:
         postprocessors.append({"key": "EmbedThumbnail"})
 
-    subtitle_langs = list(media.subtitle_langs)
+    if media.write_audio and not media.write_video:
+        fmt = "bestaudio"
+        postprocessors.append({"key": "FFmpegExtractAudio", "preferredcodec": "m4a", "nopostoverwrites": True})
+    subtitle_langs = list(media.subtitle_langs) if media.write_subtitles else []
     if target.platform == Platform.BILIBILI and media.write_danmaku and "danmaku" not in subtitle_langs:
         subtitle_langs.append("danmaku")
 
@@ -317,6 +320,7 @@ def build_download_opts(
 
     opts: dict[str, Any] = {
         "format": fmt,
+        "skip_download": not (media.write_video or media.write_audio),
         "format_sort": sort_order,
         "merge_output_format": media.container,
         "paths": paths_opt,

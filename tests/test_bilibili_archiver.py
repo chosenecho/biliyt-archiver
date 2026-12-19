@@ -59,6 +59,9 @@ class _FakeBilibiliClient:
             }
         }
 
+    def get_videos_page(self, uid: int, *, pn: int = 1, ps: int = 30) -> dict[str, Any]:
+        return {"list": {"vlist": []}}
+
     def get_dynamics_page(self, uid: int, *, offset: str = "") -> dict[str, Any]:
         self.dynamic_pages_called += 1
         if offset == "":
@@ -315,8 +318,10 @@ def test_full_archiver_pipeline_and_idempotency(tmp_path: Path) -> None:
     assert (target.download_dir / "profile" / "collections.json").exists()
     assert (target.download_dir / "favorites" / "index.md").exists()
     assert list((target.download_dir / "favorites").glob("*.mp4")) == []
-    assert list((target.download_dir / "articles").glob("*/article.md"))
-    assert list((target.download_dir / "dynamics").glob("*/dynamic.md"))
+    article, = (target.download_dir / "articles").glob("*/article.md")
+    assert "专栏正文内容" in article.read_text(encoding="utf-8")
+    dynamics = (target.download_dir / "dynamics").glob("*/dynamic.md")
+    assert any("最新动态" in path.read_text(encoding="utf-8") for path in dynamics)
 
     # Verify video comment bundle has pinned + UP reply enriched + deduped top
     v_cmt_path = target.download_dir / "2026-08-02 - 示例视频 [BV17x411w7KC].comments.json"
@@ -582,3 +587,100 @@ def test_profile_sync_normalizes_relative_bfs_top_photo(tmp_path: Path, banner_s
     with ArchiveDB(target.state_dir / "biliyt.db") as db:
         row = tuple(db._conn.execute("SELECT avatar_relpath, banner_relpath FROM profiles").fetchone())
     assert row == (profile["avatar_relpath"], profile["banner_relpath"])
+
+
+def test_full_images_preserve_body_and_retry(tmp_path: Path) -> None:
+    target = _make_target(tmp_path)
+    target.archive.download_images = False
+    state = StateStore(target.state_dir)
+    calls = []
+
+    class Client(_FakeBilibiliClient):
+        def download_binary(self, url, **kwargs):
+            calls.append(url)
+            if len(calls) == 1:
+                raise OSError("timeout")
+            return b"image", "image/png"
+
+    archiver = BilibiliArchiver(state, client_factory=lambda _: Client())
+    modules = {"articles", "dynamics"}
+    archiver.sync_all(target, only=modules)
+    originals = {}
+    for module, url in [("articles", "https://i0.hdslb.com/bfs/art/p1.png"),
+                        ("dynamics", "https://i0.hdslb.com/bfs/dyn/img1.jpg")]:
+        md = next(p for p in (target.download_dir / module).glob("*/*.md") if url in p.read_text("utf-8"))
+        md.write_bytes(md.read_bytes() + f"手工编辑 [原图]({url})".encode())
+        originals[md] = md.with_suffix(".json").read_bytes()
+    target.archive.download_images = True
+    archiver.sync_all(target, only=modules, full=True, dry_run=True)
+    assert not calls
+    assert not list(target.download_dir.rglob("images"))
+    result = archiver.sync_all(target, only=modules, full=True)
+    assert result["articles"].failed == result["dynamics"].saved == 1
+    assert archiver.retry_failed_item(target, state.load_failed()[0])[0] == "downloaded"
+    assert len(calls) == 3
+    for md, original in originals.items():
+        assert md.with_suffix(".json").read_bytes() == original
+        text = md.read_text("utf-8")
+        assert "手工编辑 [原图](https://" in text
+        assert "(images/" in text
+        assert (md.parent / ("images/" + text.split("(images/")[1].split(")")[0])).is_file()
+    assert all(v.saved == 0 for v in archiver.sync_all(target, only=modules, full=True).values())
+    assert len(calls) == 3
+
+
+def test_standalone_comments_dedupe_and_refresh(tmp_path: Path) -> None:
+    target = _make_target(tmp_path)
+    state = StateStore(target.state_dir)
+    calls = []
+
+    class Client(_FakeBilibiliClient):
+        def get_videos_page(self, uid, **kwargs):
+            video = {"aid": 170001, "bvid": "BV17x411w7KC", "title": "视频"}
+            return {"list": {"vlist": [video, video]}}
+
+        def get_replies_main_page(self, **kwargs):
+            calls.append((kwargs["rtype"], kwargs["oid"]))
+            return super().get_replies_main_page(**kwargs)
+
+        def download_binary(self, *args, **kwargs):
+            pytest.fail("unexpected download")
+
+    archiver = BilibiliArchiver(state, client_factory=lambda _: Client())
+    result = archiver.sync_all(target, only={"comments"}, full=True)
+    assert result["comments"].saved == len(set(calls)) == 6
+    assert [p.name for p in target.download_dir.iterdir()] == ["comments"]
+    folder = target.download_dir / "comments"
+    assert len(list(folder.glob("*.json"))) == len(list(folder.glob("*.md"))) == 6
+    video = folder / "1-170001.json"
+    bundle = json.loads(video.read_text("utf-8"))
+    assert bundle["carrier_kind"] == "video"
+    assert bundle["up_replied"][0]["replies"][0]["content"]["message"] == "UP主亲自回复"
+    (target.download_dir / "test.info.json").write_text('{"aid":170001}', encoding="utf-8")
+    target.archive.comments.targets = ["videos"]
+    calls.clear()
+    assert archiver.sync_all(target, only={"comments"})["comments"].saved == 0
+    assert not calls
+    assert archiver.sync_all(target, only={"comments"}, refresh_comments=True)["comments"].saved == 1
+    assert len(calls) == 1
+    assert not (target.download_dir / "test.comments.json").exists()
+
+
+def test_comment_feed_failure_keeps_other_sources(tmp_path: Path) -> None:
+    target = _make_target(tmp_path)
+    target.archive.comments.targets = ["videos", "articles"]
+    target.archive.comments.max_sub_replies_per_root = 0
+
+    class Client(_FakeBilibiliClient):
+        def get_videos_page(self, uid, **kwargs):
+            raise OSError("timeout")
+
+        def get_dynamics_page(self, uid, **kwargs):
+            pytest.fail("unselected feed")
+
+    archiver = BilibiliArchiver(StateStore(target.state_dir), client_factory=lambda _: Client())
+    stats = archiver.sync_all(target, only={"comments"})["comments"]
+    assert stats.saved == stats.failed == 1
+    assert "timeout" in stats.errors[0]
+    bundle = json.loads((target.download_dir / "comments/12-987654.json").read_text("utf-8"))
+    assert not any(r.get("replies") for r in bundle["top"] + bundle["pinned"])

@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
 from biliyt.cli import app
-from biliyt.config import AppConfig, TargetConfig, load_config, resolve_target
-from biliyt.db import ArchiveDB, extract_srt_plain_text, rebuild_target_from_disk
+from biliyt.config import AppConfig, TargetConfig, resolve_target
+from biliyt.db import ArchiveDB, extract_srt_plain_text, index_subtitle_file, rebuild_target_from_disk
 from biliyt.platform import Platform
+from biliyt.state import StateStore
 
 
 def test_rebuild_can_resume_after_interruption(tmp_path: Path, monkeypatch) -> None:
@@ -240,9 +243,14 @@ def test_rebuild_from_disk_and_cli_commands(tmp_path: Path) -> None:
         assert rebuilt["videos"] == 1
         assert rebuilt["comments"] == 1
 
+    state = StateStore(target.state_dir)
+    state.append_archive_entries(target.id, ["bilibili BV17x411w7KC"])
+    state.record_failure(target_id=target.id, platform="bilibili", url="other", error="offline")
+    progress = {p: p.read_bytes() for p in (state.archive_path(target.id), state.failed_file)}
     runner = CliRunner()
     res_rebuild = runner.invoke(app, ["db", "rebuild", "-c", str(cfg_file), "--reset"])
     assert res_rebuild.exit_code == 0, res_rebuild.output
+    assert all(p.read_bytes() == data for p, data in progress.items())
 
     res_stats = runner.invoke(app, ["db", "stats", "-c", str(cfg_file)])
     assert res_stats.exit_code == 0, res_stats.output
@@ -253,29 +261,88 @@ def test_rebuild_from_disk_and_cli_commands(tmp_path: Path) -> None:
     assert "闭环要件" in res_search.output
 
 
-def test_single_target_rebuild_preserves_other_targets(tmp_path: Path) -> None:
-    cfg_file = tmp_path / "config.yaml"
-    cfg_file.write_text(
-        "targets:\n"
-        "  - id: alpha\n    platform: youtube\n    source: https://www.youtube.com/@alpha\n"
-        "  - id: beta\n    platform: youtube\n    source: https://www.youtube.com/@beta\n",
-        encoding="utf-8",
-    )
-    cfg, base = load_config(cfg_file)
-    targets = [resolve_target(cfg, t, base) for t in cfg.targets]
-    for t in targets:
-        t.download_dir.mkdir(parents=True)
-        (t.download_dir / "sample.info.json").write_text(
-            json.dumps({"id": t.id, "title": f"searchable {t.id}"}), encoding="utf-8"
+def test_independent_files_survive_rebuild(tmp_path: Path) -> None:
+    cfg = AppConfig(targets=[TargetConfig(id="demo", source="42")])
+    target = resolve_target(cfg, cfg.targets[0], tmp_path)
+    root = target.download_dir
+    (root / "group").mkdir(parents=True)
+    (root / "comments").mkdir()
+    zh = root / "group/sample.zh.srt"
+    en = root / "group/sample.en.vtt"
+    zh.write_text("中文关键词", encoding="utf-8")
+    en.write_text("WEBVTT\nEnglishKeyword", encoding="utf-8")
+    bundle = {
+        "type": 17, "oid": "45", "carrier_kind": "dynamic", "carrier_title": "sample",
+        "source_url": "https://t.bilibili.com/123", "up_uid": 42,
+        "top": [{"rpid": 1, "content": {"message": "评论内容"},
+                 "replies": [{"rpid": 2, "content": {"message": "回复内容"}}]}],
+    }
+    comment = root / "comments/17-45.json"
+    comment.write_text(json.dumps(bundle), encoding="utf-8")
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    with ArchiveDB(target.state_dir / "biliyt.db") as db:
+        for path in (zh, en, zh):
+            assert index_subtitle_file(db, target, path)
+        db.upsert_comments(
+            target_id=target.id, carrier_kind="dynamic", oid="45", rtype=17,
+            carrier_title="sample", source_url=bundle["source_url"], bundle=bundle,
+            local_path="comments/17-45.json", up_uid=42,
         )
 
-    runner = CliRunner()
-    assert runner.invoke(app, ["db", "rebuild", "-c", str(cfg_file)]).exit_code == 0
-    (targets[0].download_dir / "second.info.json").write_text(
-        json.dumps({"id": "second", "title": "second alpha"}), encoding="utf-8"
-    )
-    res = runner.invoke(app, ["db", "rebuild", "-c", str(cfg_file), "-t", "alpha"])
-    assert res.exit_code == 0, res.output
-    with ArchiveDB(targets[0].state_dir / "biliyt.db") as db:
-        assert db.stats()["counts"]["videos"] == 3
-        assert len(db.search("searchable", target_id="beta")) == 1
+        def results():
+            hits = []
+            for query, path in (("关键词", zh), ("EnglishKeyword", en), ("评论", comment), ("回复", comment)):
+                kind = "comment" if path == comment else "subtitle"
+                hit, = db.search(query, target_id=target.id, kinds={kind})
+                assert root / hit.local_path == path
+                assert hit.source_url == (bundle["source_url"] if path == comment else "")
+                assert not db.search(query, target_id="other")
+                assert not db.search(query, kinds={"video"})
+                hits.append(hit)
+            return hits
+
+        expected = results()
+        assert len(db.search("sample", kinds={"subtitle"})) == 2
+        db.reset()
+        assert rebuild_target_from_disk(db, target)["subtitles"] == 2
+        assert results() == expected
+        db.upsert_video(target_id="other", platform="youtube", info={"id": "untouched"})
+        assert rebuild_target_from_disk(db, target)["comments"] == 2
+        assert results() == expected
+        assert db.search("untouched", target_id="other")
+        assert {p: p.read_bytes() for p in root.rglob("*") if p.is_file()} == before
+
+
+def test_migrate_old_search_index(tmp_path: Path) -> None:
+    path = tmp_path / "v1.db"
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT, description TEXT)")
+        conn.execute("INSERT INTO schema_migrations VALUES (1, '', '')")
+        conn.execute("CREATE TABLE videos(target_id TEXT, video_id TEXT, subtitle_relpath TEXT)")
+        conn.execute("INSERT INTO videos VALUES ('demo', 'id', 'legacy.en.srt')")
+        conn.execute("""CREATE VIRTUAL TABLE search_fts USING fts5(
+            target_id UNINDEXED, kind UNINDEXED, item_id UNINDEXED, display_title UNINDEXED,
+            title, body, published_at UNINDEXED, source_url UNINDEXED, tokenize='trigram')""")
+        conn.execute("INSERT INTO search_fts VALUES ('demo','video','id','test','test','legacy','','')")
+        conn.execute("INSERT INTO search_fts VALUES ('demo','subtitle','id','test','test','english','','')")
+    with ArchiveDB(path) as db:
+        old, = db.search("english")
+        assert old.local_path == "legacy.en.srt"
+        assert old.item_id == "id"
+
+        cfg = AppConfig(targets=[TargetConfig(id="demo", source="42")])
+        target = resolve_target(cfg, cfg.targets[0], tmp_path)
+        root = target.download_dir
+        root.mkdir(parents=True)
+        (root / "legacy.info.json").write_text(json.dumps({"id": "id"}), encoding="utf-8")
+        for lang in ("en", "fr"):
+            path = root / f"legacy.{lang}.srt"
+            path.write_text("updated", encoding="utf-8")
+            assert index_subtitle_file(db, target, path)
+        assert not db.search("english")
+        assert sorted((h.item_id, h.local_path) for h in db.search("updated")) == [
+            ("id", "legacy.en.srt"), ("id", "legacy.fr.srt"),
+        ]
+        hit, = db.search("legacy", kinds={"video"})
+        assert hit.item_id == "id"
+        assert hit.local_path == ""

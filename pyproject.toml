@@ -36,7 +36,7 @@ dependencies = [
 Homepage = "https://github.com/chosenecho/biliyt-archiver"
 Repository = "https://github.com/chosenecho/biliyt-archiver"
 Issues = "https://github.com/chosenecho/biliyt-archiver/issues"
-Changelog = "https://github.com/chosenecho/biliyt-archiver/blob/main/CHANGELOG.md"
+Changelog = "https://github.com/chosenecho/biliyt-archiver/releases"
 
 [project.scripts]
 biliyt = "biliyt.cli:app"
@@ -65,7 +65,9 @@ include = [
     "/docs",
     "/README.md",
     "/LICENSE",
-    "/CHANGELOG.md",
+    "/PRD.md",
+    "/ARCHITECTURE.md",
+    "/AGENTS.md",
     "/config.example.yaml",
     "/pyproject.toml",
 ]

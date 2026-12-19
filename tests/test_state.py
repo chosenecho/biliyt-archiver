@@ -5,7 +5,7 @@ from uuid import UUID
 
 import pytest
 
-from biliyt.state import RunReport, StateStore, TargetRunSummary
+from biliyt.state import RunReport, StateStore, SyncLockError, TargetRunSummary
 
 
 @pytest.mark.parametrize("initial", [b"", b"mock A", b"mock A\n", b"mock A\r\n"])
@@ -94,3 +94,13 @@ def test_save_and_load_report(tmp_path: Path) -> None:
     assert loaded["run_id"] == report.run_id
     assert str(UUID(report.run_id)) == report.run_id
     assert loaded["warnings"] == []
+
+
+def test_sync_lock_blocks_overlapping_writers_and_releases(tmp_path: Path) -> None:
+    store = StateStore(tmp_path)
+    with store.acquire_sync_lock():
+        for writer in (store, StateStore(tmp_path)):
+            with pytest.raises(SyncLockError), writer.acquire_sync_lock():
+                pytest.fail("second writer entered")
+    with store.acquire_sync_lock():
+        assert store.lock_file.exists()

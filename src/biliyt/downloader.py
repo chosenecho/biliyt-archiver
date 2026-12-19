@@ -7,7 +7,7 @@ import random
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal
@@ -18,6 +18,7 @@ from yt_dlp.postprocessor.common import PostProcessor
 from .bilibili.archiver import BilibiliArchiver, ExtendedProbeSummary
 from .config import ResolvedTarget
 from .options import build_daterange, build_download_opts, build_probe_opts, evaluate_video_filters
+from .outputs import SUBS, VIDEO, Files, LocalFiles, requested
 from .platform import Platform
 from .state import RunReport, StateStore, TargetRunSummary
 
@@ -31,6 +32,11 @@ class ProbeEntry:
     reason: str = ""
     duration: float | None = None
     upload_date: str | None = None
+
+
+@dataclass
+class _PlannedEntry(ProbeEntry):
+    parts: list[tuple[str, str, Files]] = field(default_factory=list)
 
 
 @dataclass
@@ -183,6 +189,7 @@ class SyncEngine:
         *,
         limit_override: int | None = None,
         full: bool = False,
+        local: LocalFiles | None = None,
     ) -> ProbeResult:
         logger = _CaptureLogger()
         opts = build_probe_opts(target, limit_override=limit_override, full=full, logger=logger)
@@ -194,7 +201,7 @@ class SyncEngine:
             nonlocal part_counts
             if not video_id:
                 return False
-            if video_id in archived_ids:
+            if video_id in archived_ids and not _expected_part_count(entry):
                 return True
             if part_counts is None:
                 # Preserve the original prefix rule even when the ID itself contains underscores.
@@ -207,6 +214,7 @@ class SyncEngine:
 
         daterange = build_daterange(target.filters)
         early_stop_after = None if full else target.filters.early_stop_after
+        entry_type = _PlannedEntry if local is not None else ProbeEntry
 
         try:
             with self._ydl_factory(opts) as ydl:
@@ -230,7 +238,7 @@ class SyncEngine:
                     duration = entry.get("duration")
                     upload_date = entry.get("upload_date")
 
-                    if archived(video_id, entry):
+                    if local is None and archived(video_id, entry):
                         reason = "已在归档记录中"
                         status = "archived"
                         consecutive_archived += 1
@@ -242,7 +250,11 @@ class SyncEngine:
                             reason = evaluate_video_filters(entry, target.filters, target.platform, incomplete=True) or ""
                         status = "filtered" if reason else "pending"
 
-                    result.entries.append(ProbeEntry(url, video_id, title, status, reason, duration, upload_date))
+                    item = entry_type(url, video_id, title, status, reason, duration, upload_date)
+                    if isinstance(item, _PlannedEntry):
+                        total = _expected_part_count(entry) if target.platform == Platform.BILIBILI else None
+                        self._plan_files(target, item, local, total)
+                    result.entries.append(item)
                     if early_stop_after is not None and consecutive_archived >= early_stop_after:
                         result.early_stopped = True
                         break
@@ -252,6 +264,37 @@ class SyncEngine:
 
         return result
 
+    def _plan_files(self, target: ResolvedTarget, item: _PlannedEntry, local: LocalFiles, total: int | None = None) -> None:
+        if not item.video_id or item.status == "filtered":
+            return
+        descriptions = []
+        for key, number in local.candidates(item.video_id, total):
+            files = local.files.get(key, Files())
+            needs = requested(files.missing(target.media), target.platform)
+            if needs:
+                url = f"{item.url.split('?')[0]}?p={number}" if number else item.url
+                item.parts.append((key, url, files))
+                descriptions.append(f"{key}: {', '.join(needs)}")
+        item.status = "pending" if item.parts else "archived"
+        item.reason = " / ".join(descriptions) or "已齐全"
+
+    def _sync_item(self, target: ResolvedTarget, item: ProbeEntry) -> tuple[str, str]:
+        if not isinstance(item, _PlannedEntry) or not item.parts:
+            return self._download_single(target, item.url, video_id=item.video_id, title=item.title)
+        saved = False
+        errors = []
+        for key, url, files in item.parts:
+            media = files.missing(target.media)
+            outcome, detail = self._download_single(
+                replace(target, media=media), url, video_id=key, title=item.title, existing=files,
+            )
+            if outcome == "failed":
+                errors.append(detail)
+            saved |= outcome == "downloaded"
+        if errors:
+            return "failed", " / ".join(errors)
+        return ("downloaded", "ok") if saved else ("filtered", "无可获取的缺失内容")
+
     def _download_single(
         self,
         target: ResolvedTarget,
@@ -259,13 +302,17 @@ class SyncEngine:
         *,
         video_id: str | None = None,
         title: str | None = None,
+        existing: Files | None = None,
     ) -> tuple[Literal["downloaded", "filtered", "archived", "failed"], str]:
         """Download one candidate URL. Returns `(outcome, detail)` where outcome in {'downloaded','filtered','archived','failed'}."""
         target.download_dir.mkdir(parents=True, exist_ok=True)
         if target.temp_dir is not None:
             target.temp_dir.mkdir(parents=True, exist_ok=True)
 
-        archive = _DownloadArchive(self.state.read_archive_entries(target.id))
+        entries = self.state.read_archive_entries(target.id)
+        if existing is not None and video_id:
+            entries.difference_update({line for line in entries if line.endswith(" " + video_id)})
+        archive = _DownloadArchive(entries)
         downloaded_flag = False
         logger = _CaptureLogger()
         info_files: list[Path] = []
@@ -290,51 +337,102 @@ class SyncEngine:
                 downloaded_flag = True
             self._emit("progress", target_id=target.id, url=url, title=title, data=data)
 
-        opts = build_download_opts(
-            target,
-            archive_path=None,
-            simulate=False,
-            progress_hooks=[_progress_hook],
-            logger=logger,
-        )
+        outputs: set[Path] = set()
+        sidecar_ids: set[str] = set()
+        subtitle_failure = ""
 
+        def collect(data: dict[str, Any]) -> None:
+            if data["status"] != "finished" or data["postprocessor"] != "MoveFiles":
+                return
+            info = data["info_dict"]
+            previous = len(outputs)
+            source = Path(info["filepath"])
+            final = Path(info.get("__finaldir") or source.parent) / source.name
+            if info.get("infojson_filename"):
+                metadata = Path(info["infojson_filename"])
+                if metadata.is_file() and metadata.stat().st_size:
+                    outputs.add(metadata)
+            if not sidecars_only and final.is_file() and final.stat().st_size:
+                outputs.add(final)
+            for src, dst in (info.get("__files_to_move") or {}).items():
+                file = Path(dst) if dst else final.parent / Path(src).name
+                if file.is_file() and file.stat().st_size:
+                    outputs.add(file)
+            if sidecars_only and len(outputs) > previous and info.get("id"):
+                sidecar_ids.add(str(info["id"]))
+
+        media = target.media
+        if existing and existing.video and media.write_audio:
+            from .media import extract_audio
+            try:
+                outputs.add(extract_audio(existing.video))
+            except (OSError, RuntimeError) as exc:
+                return failed(str(exc))
+            media = media.model_copy(update={"write_audio": False})
+            target = replace(target, media=media)
+
+        opts = build_download_opts(
+            target, archive_path=None, simulate=False, progress_hooks=[_progress_hook],
+            postprocessor_hooks=[collect], logger=logger,
+        )
+        sidecars_only = bool(opts.get("skip_download"))
         opts["download_archive"] = archive
         try:
             try:
-                download(opts)
+                if requested(media, target.platform):
+                    download(opts)
             except yt_dlp.utils.DownloadError as exc:
                 if not (_is_subtitle_download_error(str(exc)) and (
                     opts.get("writesubtitles") or opts.get("writeautomaticsub")
                 )):
                     raise
-                self._emit(
-                    "item_warning", target_id=target.id, url=url, title=title,
-                    message=f"字幕下载失败（将跳过字幕继续下载视频）: {exc}",
-                )
+                subtitle_failure = f"字幕下载失败: {exc}"
+                self._emit("item_warning", target_id=target.id, url=url, title=title, message=subtitle_failure)
                 logger.errors.clear()
-                download(_without_subtitles(opts))
-        except (OSError, yt_dlp.utils.YoutubeDLError) as exc:
-            # Earlier playlist entries may have succeeded before the error.
+                if media.write_video or media.write_audio or media.write_info_json or media.write_thumbnail:
+                    download(_without_subtitles(opts))
+            if media.write_video and media.write_audio:
+                from .media import extract_audio
+                for video in outputs:
+                    if video.suffix.lower() in VIDEO:
+                        extract_audio(video)
+        except (OSError, RuntimeError, yt_dlp.utils.YoutubeDLError) as exc:
             if archive.added:
                 self.state.append_archive_entries(target.id, archive.added)
             return failed(str(exc))
 
-        added_entries = archive.added and self.state.append_archive_entries(target.id, archive.added)
-        if downloaded_flag or bool(added_entries):
-            self.state.remove_failure(target.id, url, item_type="video")
+        # Sidecar-only downloads can finish without media progress or an archive event.
+        if sidecars_only and outputs and video_id and not archive.added:
+            for key in sorted(sidecar_ids or {video_id}):
+                archive.add(f"{target.platform.value} {key}")
+        if archive.added and (not sidecars_only or outputs):
+            self.state.append_archive_entries(target.id, archive.added)
+        if outputs or (not sidecars_only and (downloaded_flag or archive.added)):
+            info_files.extend(p for p in outputs if p.name.endswith(".info.json") and p not in info_files)
             try:
-                self._index_downloaded_video(target, video_id, info_files=info_files)
+                if media.write_info_json or info_files:
+                    self._index_downloaded_video(target, video_id, info_files=info_files)
+                elif subs := [p for p in outputs if p.suffix.lower() in SUBS]:
+                    from .db import ArchiveDB, index_subtitle_file
+                    with self._db_lock, ArchiveDB(self.state.state_dir / "biliyt.db") as db:
+                        for path in subs:
+                            index_subtitle_file(db, target, path)
             except Exception as exc:
-                self._emit("item_warning", target_id=target.id, url=url, message=f"视频已保存，索引更新失败: {exc}")
+                self._emit("item_warning", target_id=target.id, url=url, message=f"文件已保存，索引更新失败: {exc}")
+            if subtitle_failure:
+                return failed(subtitle_failure)
+            self.state.remove_failure(target.id, url, item_type="video")
             return "downloaded", "ok"
 
         # If yt-dlp exited cleanly without downloading or archiving, it was either
         # skipped by full-metadata filter / daterange or already archived.
+        if subtitle_failure:
+            return failed(subtitle_failure)
         if logger.errors:
             return failed("; ".join(logger.errors))
 
         self.state.remove_failure(target.id, url, item_type="video")
-        return "filtered", "被过滤条件或日期区间跳过"
+        return "filtered", "平台未提供所选内容或被过滤" if sidecars_only else "被过滤条件或日期区间跳过"
 
     def _index_downloaded_video(
         self,
@@ -395,11 +493,16 @@ class SyncEngine:
             else (target.platform != Platform.BILIBILI or target.archive.videos)
         )
 
-        if run_videos:
+        if run_videos and requested(target.media, target.platform):
             self._emit("probe_start", target=target)
             # In sync mode, `--limit` caps new downloads rather than truncating the probe scan window
             # so `--full --limit N` can incrementally backfill historical unarchived videos in batches.
-            probe = self.probe_target(target, limit_override=None, full=full)
+            local = LocalFiles(target, self.state.read_archive_video_ids(target.id)) if full else None
+            if local and local.unmatched:
+                self._emit("item_warning", message=(
+                    f"{local.unmatched} 组文件无法匹配作品，可能重复获取。请保留文件名中的 ID 或 .info.json。"
+                ))
+            probe = self.probe_target(target, limit_override=None, full=full, local=local)
             if probe.error:
                 summary.failed += 1
                 summary.errors.append(probe.error)
@@ -456,12 +559,7 @@ class SyncEngine:
                                 item=item,
                             )
                             try:
-                                outcome, detail = self._download_single(
-                                    target,
-                                    item.url,
-                                    video_id=item.video_id,
-                                    title=item.title,
-                                )
+                                outcome, detail = self._sync_item(target, item)
                             except BaseException:
                                 with queue_lock:
                                     in_flight -= 1
@@ -567,6 +665,7 @@ class SyncEngine:
                 summaries.append(summary)
                 continue
 
+            local = None
             for idx, rec in enumerate(recs, start=1):
                 self._emit(
                     "retry_start",
@@ -576,12 +675,17 @@ class SyncEngine:
                     record=rec,
                 )
                 if rec.item_type == "video":
-                    outcome, detail = self._download_single(
-                        target,
-                        rec.url,
-                        video_id=rec.video_id,
-                        title=rec.title,
-                    )
+                    if local is None:
+                        local = LocalFiles(target, self.state.read_archive_video_ids(tid))
+                    item = _PlannedEntry(rec.url, rec.video_id, rec.title or "", "pending")
+                    self._plan_files(target, item, local)
+                    if item.status == "archived":
+                        self.state.remove_failure(tid, rec.url, item_type="video")
+                        outcome, detail = "filtered", "已齐全或未选择"
+                    else:
+                        outcome, detail = self._sync_item(target, item)
+                        if outcome != "failed":
+                            self.state.remove_failure(tid, rec.url, item_type="video")
                 else:
                     outcome, detail = self.bili_archiver.retry_failed_item(target, rec)
                 if outcome == "downloaded":

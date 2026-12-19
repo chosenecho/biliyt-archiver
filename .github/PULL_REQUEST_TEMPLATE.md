@@ -11,7 +11,7 @@
 
 ## 自检清单
 
-- [ ] 本地单元测试全部通过（`uv run pytest -v`，且无真实外网请求）
-- [ ] Ruff 静态检查通过（`uvx ruff check src tests`）
-- [ ] 如修改 `config.py`，已同步更新 `config.example.yaml` 与 `docs/configuration.md`
+- [ ] 已说明测了什么、结果如何，以及哪些项目未测
+- [ ] 已运行适用的静态检查及 `git diff --check`
+- [ ] 如修改 `config.py`，已同步更新 `config.example.yaml` 与 README 中的常用配置
 - [ ] 确认未包含 `config.yaml`、`cookies/`、真实 Cookie/Token 或本机绝对路径

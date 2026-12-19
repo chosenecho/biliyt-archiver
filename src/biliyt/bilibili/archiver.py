@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 from pathlib import Path
 from typing import Any, Callable
 
@@ -156,6 +158,18 @@ class _CommentCarrier:
     archive_key: str
     source_url: str
     published_at: datetime | None = None
+
+
+def _article_images(meta: dict[str, Any], opus_detail: dict[str, Any] | None, html_text: str | None) -> list[str]:
+    img_urls: list[str] = []
+    if opus_detail:
+        img_urls.extend(extract_opus_image_urls(opus_detail))
+    if html_text:
+        img_urls.extend(extract_legacy_html_images(html_text))
+    for cover_url in (meta.get("origin_image_urls") or meta.get("image_urls") or []):
+        if isinstance(cover_url, str) and cover_url:
+            img_urls.append(normalize_url(cover_url))
+    return img_urls
 
 
 def create_bilibili_client(target: ResolvedTarget) -> BilibiliWebClient:
@@ -490,15 +504,7 @@ class BilibiliArchiver:
             except BilibiliApiError:
                 html_text = None
 
-        img_urls: list[str] = []
-        if opus_detail:
-            img_urls.extend(extract_opus_image_urls(opus_detail))
-        if html_text:
-            img_urls.extend(extract_legacy_html_images(html_text))
-        for cover_url in (meta.get("origin_image_urls") or meta.get("image_urls") or []):
-            if isinstance(cover_url, str) and cover_url:
-                img_urls.append(normalize_url(cover_url))
-
+        img_urls = _article_images(meta, opus_detail, html_text)
         localizer = ImageLocalizer(
             client,
             enabled=target.archive.download_images,
@@ -576,6 +582,45 @@ class BilibiliArchiver:
                     break
                 pn += 1
 
+    def _fill_images(
+        self, target: ResolvedTarget, client: BilibiliWebClient, source: Path, url: str, dry_run: bool,
+    ) -> bool:
+        payload = json.loads(source.read_text(encoding="utf-8"))
+        dynamic = source.stem == "dynamic"
+        urls = extract_dynamic_image_urls(payload) if dynamic else _article_images(
+            payload["meta"], payload.get("opus_detail"), payload.get("html_text"),
+        )
+        if not urls:
+            return False
+        folder = source.parent
+        localizer = ImageLocalizer(client, referer=url)
+        mapping = localizer.localize(urls, folder / "images", dry_run=dry_run)
+        md = source.with_suffix(".md")
+        text = md.read_bytes().decode("utf-8")
+        updated = re.sub(
+            r"(!\[[^\]\n]*\]\()([^\n)]+)\)",
+            lambda m: m[1] + mapping.get(m[2], m[2]) + ")", text,
+        )
+        if dry_run or (not localizer.missing and updated == text):
+            return bool(localizer.missing or updated != text)
+        if updated != text:
+            temp = md.with_suffix(".md.tmp")
+            temp.write_bytes(updated.encode("utf-8"))
+            temp.replace(md)
+        rel = _rel_posix(folder, target.download_dir)
+        fields = dict(target_id=target.id, markdown_content=updated, folder_relpath=rel,
+                      images_relpaths=[f"{rel}/{path}" for path in mapping.values()])
+        if dynamic:
+            self._try_index(target, "dynamic", payload["id_str"],
+                            lambda db: db.upsert_dynamic(item=payload, **fields))
+        else:
+            self._try_index(target, "article", f"cv{payload['cv_id']}",
+                            lambda db: db.upsert_article(payload=payload, **fields))
+        failed = [u for u in localizer.missing if u not in mapping]
+        if failed:
+            raise OSError(f"{len(failed)} 张图片下载失败")
+        return True
+
     def _sync_feed(
         self, module: str, target: ResolvedTarget, client: BilibiliWebClient, uid: int,
         limit: int | None, full: bool, dry_run: bool,
@@ -587,6 +632,12 @@ class BilibiliArchiver:
         kind = "dynamic" if dynamic else "article"
         scan_limit = target.archive.dynamics_limit if dynamic else target.archive.articles_limit
         save = self._save_single_dynamic if dynamic else self._save_single_article
+        sources = {}
+        if full and target.archive.download_images and archived:
+            for path in (target.download_dir / module).glob(f"*/{kind}.json"):
+                folder = path.parent.name
+                key = folder.rsplit(" - ", 1)[-1] if dynamic else folder.rsplit("[", 1)[-1].rstrip("]")
+                sources[key] = path
         consecutive = pending = 0
         try:
             for item in self._feed_items(client, uid, dynamic):
@@ -600,7 +651,8 @@ class BilibiliArchiver:
 
                 stats.discovered += 1
                 key = item_id if dynamic else f"cv{item_id}"
-                if key in archived:
+                source = sources.get(key) if key in archived else None
+                if key in archived and not source:
                     stats.already_archived += 1
                     if not dynamic or not self._is_pinned_dynamic(item):
                         consecutive += 1
@@ -609,14 +661,19 @@ class BilibiliArchiver:
                     continue
 
                 consecutive = 0
-                pending += 1
-                if dry_run:
-                    continue
                 url = f"https://t.bilibili.com/{key}" if dynamic else f"https://www.bilibili.com/read/{key}"
                 try:
-                    save(target, client, item)
-                    self.state.append_namespace_archive(target.id, module, key)
-                    archived.add(key)
+                    if source:
+                        if not self._fill_images(target, client, source, url, dry_run):
+                            stats.already_archived += 1
+                            continue
+                    elif not dry_run:
+                        save(target, client, item)
+                        self.state.append_namespace_archive(target.id, module, key)
+                        archived.add(key)
+                    pending += 1
+                    if dry_run:
+                        continue
                     self.state.remove_failure(target.id, url, item_type=kind)
                     stats.saved += 1
                 except (BilibiliRiskControlError, BilibiliAuthError):
@@ -624,11 +681,16 @@ class BilibiliArchiver:
                 except Exception as exc:
                     stats.failed += 1
                     stats.errors.append(f"{kind} {key}: {exc}")
+                    if dry_run:
+                        continue
+                    extra = {"dynamic_id": key} if dynamic else {"cv_id": item_id, "meta": item}
+                    if source:
+                        extra["image_source"] = _rel_posix(source, target.download_dir)
                     self.state.record_failure(
                         target_id=target.id, platform=target.platform.value, url=url, video_id=key,
                         title=f"动态 {key}" if dynamic else str(item.get("title") or key),
                         error=str(exc), item_type=kind,
-                        extra={"dynamic_id": key} if dynamic else {"cv_id": item_id, "meta": item},
+                        extra=extra,
                     )
         except (BilibiliRiskControlError, BilibiliAuthError) as exc:
             self._emit("ext_module_done", target=target, module=module, stats=stats)
@@ -776,10 +838,12 @@ class BilibiliArchiver:
         max_sub: int,
     ) -> dict[str, Any]:
         """Fetch full sub-replies (up to `max_sub`) for a pinned or UP-replied root comment."""
-        if max_sub <= 0:
-            return reply
         rcount = int(reply.get("rcount") or 0)
         existing = reply.get("replies") or []
+        if len(existing) > max_sub:
+            return {**reply, "replies": existing[:max_sub]}
+        if max_sub <= 0:
+            return reply
         if rcount <= len(existing):
             return reply
 
@@ -912,6 +976,8 @@ class BilibiliArchiver:
                 up_replied.append(enriched)
                 enriched_top.append(enriched)
             else:
+                if len(r.get("replies") or []) > max_sub_replies_per_root:
+                    r = {**r, "replies": r["replies"][:max_sub_replies_per_root]}
                 enriched_top.append(r)
 
         return {
@@ -930,95 +996,107 @@ class BilibiliArchiver:
             "top": enriched_top,
         }
 
-    def _discover_comment_carriers(self, target: ResolvedTarget) -> Iterator[_CommentCarrier]:
-        enabled_targets = set(target.archive.comments.targets)
+    @staticmethod
+    def _video_items(client: BilibiliWebClient, uid: int) -> Iterator[dict[str, Any]]:
+        pn, ps = 1, 30
+        while True:
+            data = client.get_videos_page(uid, pn=pn, ps=ps)
+            items = (data.get("list") or {}).get("vlist") or []
+            yield from (item for item in items if isinstance(item, dict))
+            total = int((data.get("page") or {}).get("count") or 0)
+            if len(items) < ps or (total and pn * ps >= total):
+                break
+            pn += 1
 
-        if "videos" in enabled_targets:
-            video_dirs = [target.download_dir]
-            if (target.download_dir / "videos").is_dir():
-                video_dirs.append(target.download_dir / "videos")
-            for vdir in video_dirs:
-                if not vdir.exists():
+    @staticmethod
+    def _comment_carrier(
+        root: Path, kind: str, item: dict[str, Any], path: Path | None = None,
+    ) -> _CommentCarrier | None:
+        if kind == "videos":
+            bvid = str(item.get("bvid") or item.get("id") or item.get("display_id") or "")
+            oid = str(item.get("aid") or bv_to_av(bvid) or "")
+            rtype = 1
+            key = f"video:{oid}"
+            title = str(item.get("title") or bvid or f"av{oid}")
+            url = str(item.get("webpage_url") or f"https://www.bilibili.com/video/{bvid or 'av' + oid}")
+            published = (
+                _parse_unix_datetime(item.get("created") or item.get("timestamp"))
+                or _parse_unix_datetime(item.get("release_timestamp"))
+                or _parse_upload_date(item.get("upload_date"))
+            )
+        elif kind == "articles":
+            meta = item.get("meta") or item
+            oid = str(item.get("cv_id") or meta.get("id") or "")
+            rtype = 12
+            key = f"article:{oid}"
+            title = str(meta.get("title") or f"专栏 cv{oid}")
+            url = f"https://www.bilibili.com/read/cv{oid}"
+            published = _parse_unix_datetime(meta.get("publish_time"))
+        else:
+            dyn_id = str(item.get("id_str") or "")
+            basic = item.get("basic") or {}
+            oid = str(basic.get("comment_id_str") or dyn_id)
+            rtype = int(basic.get("comment_type") or 17)
+            key = f"dynamic:{rtype}:{oid}"
+            title = f"动态 {dyn_id}"
+            url = f"https://t.bilibili.com/{dyn_id}"
+            author = (item.get("modules") or {}).get("module_author") or {}
+            published = _parse_unix_datetime(author.get("pub_ts"))
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", oid) or oid == "0":
+            return None
+        standalone = root / "comments" / f"{rtype}-{oid}.json"
+        if path is None or (not path.exists() and standalone.exists()):
+            path = standalone
+        return _CommentCarrier(kind, oid, rtype, title, path, path.with_suffix(".md"), key, url, published)
+
+    def _discover_comment_carriers(
+        self, target: ResolvedTarget, client: BilibiliWebClient, uid: int, full: bool,
+        synced_feeds: set[str], stats: ExtendedModuleStats,
+    ) -> Iterator[_CommentCarrier]:
+        root = target.download_dir
+        enabled = set(target.archive.comments.targets)
+        seen: set[tuple[int, str]] = set()
+        for kind in ("videos", "articles", "dynamics"):
+            if kind not in enabled:
+                continue
+            if kind == "videos":
+                files = [p for folder in (root, root / "videos")
+                         for p in sorted(folder.glob("*.info.json"), reverse=True)]
+            else:
+                files = sorted((root / kind).glob(f"*/{kind[:-1]}.json"), reverse=True)
+            for file in files:
+                try:
+                    item = json.loads(file.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
                     continue
-                for info_file in sorted(vdir.glob("*.info.json"), reverse=True):
-                    try:
-                        info = json.loads(info_file.read_text(encoding="utf-8", errors="ignore"))
-                    except Exception:
-                        continue
-                    bvid = str(info.get("id") or info.get("display_id") or "")
-                    aid = info.get("aid") or bv_to_av(bvid)
-                    if not aid:
-                        continue
-                    stem = info_file.name[: -len(".info.json")]
-                    pub_dt = (
-                        _parse_unix_datetime(info.get("timestamp"))
-                        or _parse_unix_datetime(info.get("release_timestamp"))
-                        or _parse_upload_date(info.get("upload_date"))
-                    )
-                    yield _CommentCarrier(
-                        kind="videos",
-                        oid=str(aid),
-                        rtype=1,
-                        title=str(info.get("title") or bvid),
-                        json_path=info_file.with_name(f"{stem}.comments.json"),
-                        md_path=info_file.with_name(f"{stem}.comments.md"),
-                        archive_key=f"video:{aid}",
-                        source_url=str(info.get("webpage_url") or f"https://www.bilibili.com/video/{bvid}"),
-                        published_at=pub_dt,
-                    )
+                if not isinstance(item, dict):
+                    continue
+                name = file.name.removesuffix(".info.json") + ".comments.json" if kind == "videos" else "comments.json"
+                carrier = self._comment_carrier(root, kind, item, file.with_name(name))
+                if carrier and (carrier.rtype, carrier.oid) not in seen:
+                    seen.add((carrier.rtype, carrier.oid))
+                    yield carrier
 
-        if "articles" in enabled_targets:
-            art_root = target.download_dir / "articles"
-            if art_root.is_dir():
-                for art_file in sorted(art_root.glob("*/article.json"), reverse=True):
-                    try:
-                        payload = json.loads(art_file.read_text(encoding="utf-8", errors="ignore"))
-                    except Exception:
-                        continue
-                    cv_id = str(payload.get("cv_id") or "")
-                    meta = payload.get("meta") or {}
-                    if not cv_id:
-                        continue
-                    pub_dt = _parse_unix_datetime(meta.get("publish_time"))
-                    yield _CommentCarrier(
-                        kind="articles",
-                        oid=cv_id,
-                        rtype=12,
-                        title=str(meta.get("title") or f"专栏 cv{cv_id}"),
-                        json_path=art_file.with_name("comments.json"),
-                        md_path=art_file.with_name("comments.md"),
-                        archive_key=f"article:{cv_id}",
-                        source_url=f"https://www.bilibili.com/read/cv{cv_id}",
-                        published_at=pub_dt,
-                    )
-
-        if "dynamics" in enabled_targets:
-            dyn_root = target.download_dir / "dynamics"
-            if dyn_root.is_dir():
-                for dyn_file in sorted(dyn_root.glob("*/dynamic.json"), reverse=True):
-                    try:
-                        item = json.loads(dyn_file.read_text(encoding="utf-8", errors="ignore"))
-                    except Exception:
-                        continue
-                    dyn_id = str(item.get("id_str") or "")
-                    basic = item.get("basic") or {}
-                    oid = str(basic.get("comment_id_str") or dyn_id)
-                    rtype = int(basic.get("comment_type") or 17)
-                    if not oid:
-                        continue
-                    author_mod = (item.get("modules") or {}).get("module_author") or {}
-                    pub_dt = _parse_unix_datetime(author_mod.get("pub_ts"))
-                    yield _CommentCarrier(
-                        kind="dynamics",
-                        oid=oid,
-                        rtype=rtype,
-                        title=f"动态 {dyn_id}",
-                        json_path=dyn_file.with_name("comments.json"),
-                        md_path=dyn_file.with_name("comments.md"),
-                        archive_key=f"dynamic:{rtype}:{oid}",
-                        source_url=f"https://t.bilibili.com/{dyn_id}",
-                        published_at=pub_dt,
-                    )
+        # Already synced feeds have just written the same items locally.
+        sources = {
+            "videos": (self._video_items(client, uid), target.filters.recent_limit),
+            "articles": (self._feed_items(client, uid, False), target.archive.articles_limit),
+            "dynamics": (self._feed_items(client, uid, True), target.archive.dynamics_limit),
+        }
+        for kind, (items, limit) in sources.items():
+            if kind not in enabled or kind in synced_feeds:
+                continue
+            try:
+                for item in islice(items, None if full else limit):
+                    carrier = self._comment_carrier(root, kind, item)
+                    if carrier and (carrier.rtype, carrier.oid) not in seen:
+                        seen.add((carrier.rtype, carrier.oid))
+                        yield carrier
+            except (BilibiliRiskControlError, BilibiliAuthError):
+                raise
+            except (BilibiliApiError, OSError, ValueError) as exc:
+                stats.failed += 1
+                stats.errors.append(f"评论列表 {kind}: {exc}")
 
     def _should_refresh_archived_comment(
         self,
@@ -1051,6 +1129,10 @@ class BilibiliArchiver:
             include_up_replies=ccfg.include_up_replies,
             max_sub_replies_per_root=ccfg.max_sub_replies_per_root,
         )
+        kind = carrier.kind.removesuffix("s")
+        if kind not in {"video", "dynamic", "article"}:
+            kind = {1: "video", 12: "article"}.get(carrier.rtype, "dynamic")
+        bundle.update(carrier_kind=kind, carrier_title=carrier.title, source_url=carrier.source_url, up_uid=uid)
         _write_json(carrier.json_path, bundle)
         _write_text(
             carrier.md_path,
@@ -1062,15 +1144,13 @@ class BilibiliArchiver:
                 up_uid=uid,
             ),
         )
-        kind = carrier.kind.removesuffix("s")
-        if kind not in {"video", "dynamic", "article"}:
-            kind = {1: "video", 12: "article"}.get(carrier.rtype, "dynamic")
         self._try_index(
             target,
             "comment",
             carrier.archive_key or f"{kind}:{carrier.rtype}:{carrier.oid}",
             lambda db: db.upsert_comments(
                 target_id=target.id,
+                local_path=_rel_posix(carrier.json_path, target.download_dir),
                 carrier_kind=kind,
                 oid=carrier.oid,
                 rtype=carrier.rtype,
@@ -1098,6 +1178,7 @@ class BilibiliArchiver:
         full: bool = False,
         dry_run: bool = False,
         refresh: bool = False,
+        synced_feeds: set[str] | None = None,
     ) -> ExtendedModuleStats:
         stats = ExtendedModuleStats()
         self._emit("ext_module_start", target=target, module="comments")
@@ -1106,7 +1187,7 @@ class BilibiliArchiver:
             self._emit("ext_module_done", target=target, module="comments", stats=stats)
             return stats
 
-        carriers = self._discover_comment_carriers(target)
+        carriers = self._discover_comment_carriers(target, client, uid, full, synced_feeds or set(), stats)
         archived_meta = self.state.read_namespace_archive_meta(target.id, "comments")
         # Always respect explicit `--limit N` (even with `--full`) so comment backfill can run in batches.
         effective_limit = limit_override
@@ -1114,7 +1195,11 @@ class BilibiliArchiver:
         pending_seen = 0
 
         while effective_limit is None or (pending_seen if dry_run else stats.saved) < effective_limit:
-            carrier = next(carriers, None)
+            try:
+                carrier = next(carriers, None)
+            except (BilibiliRiskControlError, BilibiliAuthError) as exc:
+                self._emit("ext_module_done", target=target, module="comments", stats=stats)
+                raise _ModuleInterrupted("comments", stats, exc) from exc
             if carrier is None:
                 break
             stats.discovered += 1
@@ -1213,6 +1298,8 @@ class BilibiliArchiver:
         with self._client_factory(target) as client:
             try:
                 for name, sync, options in selected:
+                    if name == "comments" and not dry_run:
+                        options["synced_feeds"] = {k for k, v in results.items() if not v.failed}
                     results[name] = sync(target, client, uid, dry_run=dry_run, **options)
             except _ModuleInterrupted as interrupted:
                 results[interrupted.module] = interrupted.stats
@@ -1262,6 +1349,14 @@ class BilibiliArchiver:
                         md_path=md_path, archive_key=archive_key, source_url=record.url,
                     )
                     self._save_comments(target, client, uid, carrier)
+                    return "downloaded", ""
+
+                image_source = (record.extra or {}).get("image_source")
+                if image_source and record.item_type in {"article", "dynamic"}:
+                    source = (target.download_dir / image_source).resolve()
+                    source.relative_to(target.download_dir.resolve())
+                    if target.archive.download_images:
+                        self._fill_images(target, client, source, record.url, False)
                     return "downloaded", ""
 
                 if record.item_type == "article":
