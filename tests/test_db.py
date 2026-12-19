@@ -313,11 +313,14 @@ def test_independent_files_survive_rebuild(tmp_path: Path) -> None:
         assert {p: p.read_bytes() for p in root.rglob("*") if p.is_file()} == before
 
 
-def test_migrate_old_search_index(tmp_path: Path) -> None:
+@pytest.mark.parametrize("legacy_v2", [False, True], ids=["v1", "snapshot-identities-v2"])
+def test_migrate_old_search_index(tmp_path: Path, legacy_v2: bool) -> None:
     path = tmp_path / "v1.db"
     with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT, description TEXT)")
         conn.execute("INSERT INTO schema_migrations VALUES (1, '', '')")
+        if legacy_v2:
+            conn.execute("INSERT INTO schema_migrations VALUES (2, '', 'Stable profile snapshot and sync run identities')")
         conn.execute("CREATE TABLE videos(target_id TEXT, video_id TEXT, subtitle_relpath TEXT)")
         conn.execute("INSERT INTO videos VALUES ('demo', 'id', 'legacy.en.srt')")
         conn.execute("""CREATE VIRTUAL TABLE search_fts USING fts5(
@@ -325,6 +328,8 @@ def test_migrate_old_search_index(tmp_path: Path) -> None:
             title, body, published_at UNINDEXED, source_url UNINDEXED, tokenize='trigram')""")
         conn.execute("INSERT INTO search_fts VALUES ('demo','video','id','test','test','legacy','','')")
         conn.execute("INSERT INTO search_fts VALUES ('demo','subtitle','id','test','test','english','','')")
+    with ArchiveDB(path) as migrated:
+        assert migrated.search("english")[0].local_path == "legacy.en.srt"
     with ArchiveDB(path) as db:
         old, = db.search("english")
         assert old.local_path == "legacy.en.srt"

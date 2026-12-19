@@ -387,7 +387,10 @@ class ArchiveDB:
                     (1, _utc_now_iso(), "Initial structured archive + FTS5 trigram schema"),
                 )
 
-            elif 2 not in applied:
+            # An earlier deployment used migration 2 for snapshot and run IDs.
+            # Check the actual FTS columns so both historical schemas upgrade.
+            columns = {row[1] for row in self._conn.execute("PRAGMA table_info(search_fts)")}
+            if "local_path" not in columns:
                 # FTS5 cannot add a column in place. Keep old hits until files are reindexed.
                 self._conn.execute("CREATE TABLE biliyt_v1_hits AS SELECT * FROM search_fts")
                 self._conn.execute("DROP TABLE search_fts")
