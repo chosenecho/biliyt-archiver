@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from itertools import islice
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, Callable
 
 from ..config import ResolvedTarget
@@ -35,6 +36,8 @@ from .render import (
     render_dynamic_markdown,
     render_favorite_folder_markdown,
     render_favorites_index_markdown,
+    render_legacy_html_markdown,
+    render_opus_body_markdown,
     render_profile_markdown,
     sanitize_filename,
 )
@@ -99,6 +102,43 @@ def _write_json(path: Path, data: Any) -> None:
 def _write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
+
+
+def _refresh_files(files: dict[Path, str]) -> None:
+    # Stage all writes before replacing originals. Roll back a partial pair on I/O errors.
+    pending = {}
+    previous = {}
+    replaced = []
+    try:
+        for path, text in files.items():
+            previous[path] = path.read_bytes() if path.exists() else None
+            with NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+                pending[path] = Path(temp.name)
+                temp.write(text.encode("utf-8"))
+            if path.exists():
+                pending[path].chmod(path.stat().st_mode & 0o777)
+        for path, staged in pending.items():
+            staged.replace(path)
+            replaced.append(path)
+    except OSError:
+        for path in replaced:
+            if previous[path] is None:
+                path.unlink()
+            else:
+                path.write_bytes(previous[path])
+        raise
+    finally:
+        for staged in pending.values():
+            staged.unlink(missing_ok=True)
+
+
+def _save_post(folder: Path, kind: str, data: dict, markdown: str, refresh: bool) -> None:
+    raw, md = folder / f"{kind}.json", folder / f"{kind}.md"
+    if refresh:
+        _refresh_files({md: markdown, raw: json.dumps(data, ensure_ascii=False, indent=2) + "\n"})
+    else:
+        _write_json(raw, data)
+        _write_text(md, markdown)
 
 
 def _rel_posix(path: Path, root: Path) -> str:
@@ -404,23 +444,31 @@ class BilibiliArchiver:
         target: ResolvedTarget,
         client: BilibiliWebClient,
         item: dict[str, Any],
+        existing: Path | None = None,
     ) -> Path:
         dyn_id = str(item.get("id_str") or "")
         author = (item.get("modules") or {}).get("module_author") or {}
         date_str = format_unix_date(author.get("pub_ts"))
-        folder = target.download_dir / "dynamics" / f"{date_str} - {dyn_id}"
+        folder = existing or target.download_dir / "dynamics" / f"{date_str} - {dyn_id}"
 
         img_urls = extract_dynamic_image_urls(item)
         localizer = ImageLocalizer(
             client,
-            enabled=target.archive.download_images,
+            enabled=bool(existing or target.archive.download_images),
             referer=f"https://t.bilibili.com/{dyn_id}",
         )
-        image_map = localizer.localize(img_urls, folder / "images", rel_prefix="images")
+        image_map = localizer.localize(
+            img_urls, folder / "images", rel_prefix="images",
+            dry_run=bool(existing and not target.archive.download_images),
+        )
 
         md_text = render_dynamic_markdown(item, image_map)
-        _write_json(folder / "dynamic.json", item)
-        _write_text(folder / "dynamic.md", md_text)
+        if existing and (
+            not md_text.partition("\n---\n")[2].strip()
+            or ((item["modules"].get("module_dynamic") or {}).get("major") or {}).get("none")
+        ):
+            raise ValueError("动态正文为空，保留原文件")
+        _save_post(folder, "dynamic", item, md_text, existing is not None)
         folder_rel = _rel_posix(folder, target.download_dir)
         images_rel = [f"{folder_rel}/{rel}" for rel in image_map.values()]
         self._try_index(
@@ -446,8 +494,9 @@ class BilibiliArchiver:
         limit_override: int | None = None,
         full: bool = False,
         dry_run: bool = False,
+        refresh_existing: bool = False,
     ) -> ExtendedModuleStats:
-        return self._sync_feed("dynamics", target, client, uid, limit_override, full, dry_run)
+        return self._sync_feed("dynamics", target, client, uid, limit_override, full, dry_run, refresh_existing)
 
     # ------------------------------------------------------------------
     # Articles (Opus + legacy cv HTML)
@@ -458,12 +507,13 @@ class BilibiliArchiver:
         target: ResolvedTarget,
         client: BilibiliWebClient,
         meta: dict[str, Any],
+        existing: Path | None = None,
     ) -> Path:
         cv_id = str(meta.get("id") or "")
         title = str(meta.get("title") or f"cv{cv_id}")
         date_str = format_unix_date(meta.get("publish_time"))
         safe_title = sanitize_filename(title, max_len=70, fallback=f"cv{cv_id}")
-        folder = target.download_dir / "articles" / f"{date_str} - {safe_title} [cv{cv_id}]"
+        folder = existing or target.download_dir / "articles" / f"{date_str} - {safe_title} [cv{cv_id}]"
 
         view_data: dict[str, Any] | None = None
         opus_detail: dict[str, Any] | None = None
@@ -507,10 +557,13 @@ class BilibiliArchiver:
         img_urls = _article_images(meta, opus_detail, html_text)
         localizer = ImageLocalizer(
             client,
-            enabled=target.archive.download_images,
+            enabled=bool(existing or target.archive.download_images),
             referer=f"https://www.bilibili.com/read/cv{cv_id}",
         )
-        image_map = localizer.localize(img_urls, folder / "images", rel_prefix="images")
+        image_map = localizer.localize(
+            img_urls, folder / "images", rel_prefix="images",
+            dry_run=bool(existing and not target.archive.download_images),
+        )
 
         payload = {
             "cv_id": cv_id,
@@ -527,8 +580,12 @@ class BilibiliArchiver:
             html_text=html_text,
             image_map=image_map,
         )
-        _write_json(folder / "article.json", payload)
-        _write_text(folder / "article.md", md_text)
+        if existing and not (
+            (opus_detail and render_opus_body_markdown(opus_detail, image_map))
+            or (html_text and render_legacy_html_markdown(html_text, image_map))
+        ):
+            raise ValueError("专栏正文不可用，保留原文件")
+        _save_post(folder, "article", payload, md_text, existing is not None)
         folder_rel = _rel_posix(folder, target.download_dir)
         images_rel = [f"{folder_rel}/{rel}" for rel in image_map.values()]
         self._try_index(
@@ -554,8 +611,9 @@ class BilibiliArchiver:
         limit_override: int | None = None,
         full: bool = False,
         dry_run: bool = False,
+        refresh_existing: bool = False,
     ) -> ExtendedModuleStats:
-        return self._sync_feed("articles", target, client, uid, limit_override, full, dry_run)
+        return self._sync_feed("articles", target, client, uid, limit_override, full, dry_run, refresh_existing)
 
     @staticmethod
     def _feed_items(client: BilibiliWebClient, uid: int, dynamic: bool) -> Iterator[dict[str, Any]]:
@@ -623,7 +681,7 @@ class BilibiliArchiver:
 
     def _sync_feed(
         self, module: str, target: ResolvedTarget, client: BilibiliWebClient, uid: int,
-        limit: int | None, full: bool, dry_run: bool,
+        limit: int | None, full: bool, dry_run: bool, refresh_existing: bool,
     ) -> ExtendedModuleStats:
         stats = ExtendedModuleStats()
         self._emit("ext_module_start", target=target, module=module)
@@ -633,7 +691,8 @@ class BilibiliArchiver:
         scan_limit = target.archive.dynamics_limit if dynamic else target.archive.articles_limit
         save = self._save_single_dynamic if dynamic else self._save_single_article
         sources = {}
-        if full and target.archive.download_images and archived:
+        seen = set()
+        if refresh_existing or (full and target.archive.download_images and archived):
             for path in (target.download_dir / module).glob(f"*/{kind}.json"):
                 folder = path.parent.name
                 key = folder.rsplit(" - ", 1)[-1] if dynamic else folder.rsplit("[", 1)[-1].rstrip("]")
@@ -651,19 +710,26 @@ class BilibiliArchiver:
 
                 stats.discovered += 1
                 key = item_id if dynamic else f"cv{item_id}"
-                source = sources.get(key) if key in archived else None
+                if refresh_existing:
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                source = sources.get(key) if refresh_existing or key in archived else None
                 if key in archived and not source:
                     stats.already_archived += 1
                     if not dynamic or not self._is_pinned_dynamic(item):
                         consecutive += 1
-                    if not full and consecutive >= 2:
+                    if not full and not refresh_existing and consecutive >= 2:
                         break
                     continue
 
                 consecutive = 0
                 url = f"https://t.bilibili.com/{key}" if dynamic else f"https://www.bilibili.com/read/{key}"
                 try:
-                    if source:
+                    if source and refresh_existing:
+                        if not dry_run:
+                            save(target, client, item, existing=source.parent)
+                    elif source:
                         if not self._fill_images(target, client, source, url, dry_run):
                             stats.already_archived += 1
                             continue
@@ -674,14 +740,15 @@ class BilibiliArchiver:
                     pending += 1
                     if dry_run:
                         continue
-                    self.state.remove_failure(target.id, url, item_type=kind)
+                    if not (source and refresh_existing):
+                        self.state.remove_failure(target.id, url, item_type=kind)
                     stats.saved += 1
                 except (BilibiliRiskControlError, BilibiliAuthError):
                     raise
                 except Exception as exc:
                     stats.failed += 1
                     stats.errors.append(f"{kind} {key}: {exc}")
-                    if dry_run:
+                    if dry_run or (source and refresh_existing):
                         continue
                     extra = {"dynamic_id": key} if dynamic else {"cv_id": item_id, "meta": item}
                     if source:
@@ -1252,6 +1319,73 @@ class BilibiliArchiver:
     # Coordinator
     # ------------------------------------------------------------------
 
+    def refresh_video_metadata(
+        self, target: ResolvedTarget, client: BilibiliWebClient, uid: int, *,
+        limit_override: int | None, dry_run: bool,
+    ) -> ExtendedModuleStats:
+        from ..db import index_video_info_file
+
+        stats = ExtendedModuleStats()
+        module = "video_metadata"
+        self._emit("ext_module_start", target=target, module=module)
+        paths: dict[str, list[Path]] = {}
+        for path in target.download_dir.rglob("*.info.json"):
+            try:
+                info = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(info, dict) and info.get("id"):
+                paths.setdefault(re.sub(r"_p[0-9]+$", "", str(info["id"])), []).append(path)
+
+        try:
+            items = self._video_items(client, uid) if paths else iter(())
+            for item in islice(items, target.filters.recent_limit):
+                stats.discovered += 1
+                bvid = str(item.get("bvid") or "")
+                files = paths.pop(bvid, [])
+                if not files:
+                    continue
+                if dry_run:
+                    stats.already_archived += 1
+                    if stats.already_archived == limit_override:
+                        break
+                    continue
+                try:
+                    view = client.get_video_view(bvid)
+                    if view.get("bvid") != bvid or not str(view.get("title") or "").strip():
+                        raise ValueError("视频详情不完整或 ID 不符")
+                    counts = view.get("stat") or {}
+                    updates = {field: counts[key] for key, field in (
+                        ("view", "view_count"), ("like", "like_count"), ("reply", "comment_count")
+                    ) if isinstance(counts.get(key), int) and counts[key] >= 0}
+                    if isinstance(view.get("desc"), str) and view["desc"].strip():
+                        updates["description"] = view["desc"]
+                    changes = {}
+                    for path in files:
+                        info = json.loads(path.read_text(encoding="utf-8"))
+                        if info["id"] == bvid:
+                            info["title"] = view["title"]
+                        info.update(updates)
+                        changes[path] = json.dumps(info, ensure_ascii=False, indent=2) + "\n"
+                    _refresh_files(changes)
+                    for path in files:
+                        self._try_index(target, module, bvid, lambda db: index_video_info_file(db, target, path))
+                    stats.saved += 1
+                    if stats.saved == limit_override:
+                        break
+                except (BilibiliRiskControlError, BilibiliAuthError):
+                    raise
+                except Exception as exc:
+                    stats.failed += 1
+                    stats.errors.append(f"{bvid}: {exc}")
+        except (BilibiliRiskControlError, BilibiliAuthError) as exc:
+            raise _ModuleInterrupted(module, stats, exc) from exc
+        except BilibiliApiError as exc:
+            stats.failed += 1
+            stats.errors.append(str(exc))
+        self._emit("ext_module_done", target=target, module=module, stats=stats)
+        return stats
+
     def sync_all(
         self,
         target: ResolvedTarget,
@@ -1261,6 +1395,7 @@ class BilibiliArchiver:
         full: bool = False,
         dry_run: bool = False,
         refresh_comments: bool = False,
+        refresh_existing: bool = False,
     ) -> dict[str, ExtendedModuleStats]:
         """Run all selected extended Bilibili archive modules for one target."""
         results: dict[str, ExtendedModuleStats] = {}
@@ -1269,11 +1404,12 @@ class BilibiliArchiver:
 
         cfg = target.archive
         batch = {"full": full, "limit_override": limit_override}
+        feeds = {**batch, "refresh_existing": refresh_existing}
         modules = {
             "profile": (cfg.profile, self.sync_profile, {}),
             "favorites": (cfg.favorites, self.sync_favorites, {"full": full}),
-            "articles": (cfg.articles, self.sync_articles, batch),
-            "dynamics": (cfg.dynamics, self.sync_dynamics, batch),
+            "articles": (cfg.articles, self.sync_articles, feeds),
+            "dynamics": (cfg.dynamics, self.sync_dynamics, feeds),
             "comments": (
                 cfg.comments.enabled and cfg.comments.strategy != "off",
                 self.sync_comments,
@@ -1284,6 +1420,8 @@ class BilibiliArchiver:
             (name, sync, options) for name, (enabled, sync, options) in modules.items()
             if (name in only if only is not None else enabled)
         ]
+        if refresh_existing and (only is None or "videos" in only):
+            selected.append(("video_metadata", self.refresh_video_metadata, {"limit_override": limit_override}))
         if not selected:
             return results
 

@@ -684,3 +684,75 @@ def test_comment_feed_failure_keeps_other_sources(tmp_path: Path) -> None:
     assert "timeout" in stats.errors[0]
     bundle = json.loads((target.download_dir / "comments/12-987654.json").read_text("utf-8"))
     assert not any(r.get("replies") for r in bundle["top"] + bundle["pinned"])
+
+
+def test_refresh_existing_feeds(tmp_path: Path) -> None:
+    target = _make_target(tmp_path)
+    state = StateStore(target.state_dir)
+    client = _FakeBilibiliClient()
+    archiver = BilibiliArchiver(state, client_factory=lambda _: client)
+    only = {"articles", "dynamics"}
+    archiver.sync_all(target, only=only)
+    article = next(target.download_dir.glob("articles/*/article.md"))
+    comments = article.with_name("comments.json")
+    comments.write_bytes(b"[]")
+    images = list(article.parent.glob("images/*"))
+    original = client.get_articles_page(1)
+    original["articles"][0]["title"] = "newtitle"
+    client.get_articles_page = lambda *args, **kwargs: original
+    client.get_article_html = lambda _: "<p>newbody</p>"
+    target.archive.download_images = False
+    for _ in range(2):
+        result = archiver.sync_all(target, only=only, refresh_existing=True)
+        assert result["articles"].saved == 1
+        assert result["dynamics"].saved == 4
+        assert list(target.download_dir.glob("articles/*/article.md")) == [article]
+        assert "newbody" in article.read_text(encoding="utf8")
+        assert comments.read_bytes() == b"[]"
+        assert images and all(path.is_file() for path in images)
+    with ArchiveDB(target.state_dir / "biliyt.db") as db:
+        assert db.search("newbody")
+    old = {p: p.read_bytes() for p in (article, article.with_suffix(".json"))}
+    client.get_article_html = lambda _: "risk-captcha"
+    assert archiver.sync_articles(target, client, 1, refresh_existing=True).failed == 1
+    assert all(path.read_bytes() == data for path, data in old.items())
+    assert not state.load_failed()
+
+
+def test_refresh_video_metadata_without_downloads(tmp_path: Path) -> None:
+    from biliyt.downloader import SyncEngine
+
+    target = _make_target(tmp_path)
+    target.archive.videos = False
+    target.filters.recent_limit = 3
+    target.download_dir.mkdir(parents=True)
+    path = target.download_dir / "old.info.json"
+    path.write_text('{"id":"BV1","title":"old","tags":["kept"]}', encoding="utf8")
+    untouched = path.with_name("other.info.json")
+    untouched.write_bytes(b'{"id":"BV2"}')
+    state = StateStore(target.state_dir)
+    client = _FakeBilibiliClient()
+    client.get_videos_page = lambda *args, **kwargs: {
+        "list": {"vlist": [{"bvid": v} for v in ("BV3", "BV1", "BV1", "BV2")]}
+    }
+    view = {"bvid": "BV1", "title": "newvideo", "stat": {"view": 42}}
+    client.get_video_view = lambda _: view
+    engine = SyncEngine(state, ydl_factory=lambda _: pytest.fail("unexpected yt-dlp"),
+                        bili_archiver=BilibiliArchiver(state, client_factory=lambda _: client))
+    options = {"only": {"videos"}, "refresh_existing": True}
+    assert not engine.sync_target(target, dry_run=True, **options).downloaded
+    assert json.loads(path.read_bytes())["title"] == "old"
+    for _ in range(2):
+        result = engine.sync_target(target, **options)
+        assert result.downloaded == 1 and not result.failed
+        assert json.loads(path.read_bytes()) == {
+            "id": "BV1", "title": "newvideo", "tags": ["kept"], "view_count": 42,
+        }
+        assert untouched.read_bytes() == b'{"id":"BV2"}'
+    with ArchiveDB(target.state_dir / "biliyt.db") as db:
+        assert db.search("newvideo")
+    old = path.read_bytes()
+    view.clear()
+    assert engine.sync_target(target, **options).failed == 1
+    assert old == path.read_bytes()
+    assert not state.read_archive_entries(target.id)

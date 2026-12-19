@@ -264,6 +264,7 @@ def sync(
         help="仅运行指定模块，逗号分隔（profile,videos,dynamics,articles,favorites,comments）",
     ),
     full: bool = typer.Option(False, "--full", help="全量回溯并补齐已选的缺失文件（可用 --limit 分批）"),
+    refresh_existing: bool = typer.Option(False, "--refresh-existing", help="刷新近期已有 B 站视频元数据、动态和专栏"),
     refresh_comments: bool = typer.Option(False, "--refresh-comments", help="强制刷新已归档条目的精选评论"),
     dry_run: bool = typer.Option(False, "--dry-run", help="演练模式：只列出将要下载的条目，不实际下载"),
     retry_failed: bool = typer.Option(False, "--retry-failed", help="仅重试 state/failed.jsonl 中的历史失败条目"),
@@ -272,6 +273,8 @@ def sync(
     from .db import ArchiveDB
     from .downloader import SyncEngine, build_run_report
 
+    if refresh_existing and (full or retry_failed):
+        raise typer.BadParameter("--refresh-existing 不能与 --full 或 --retry-failed 同用")
     try:
         only_modules = _parse_only_modules(only)
         cfg, base_dir, targets = _load_and_select_targets(
@@ -370,6 +373,7 @@ def sync(
                         only=only_modules,
                         full=full,
                         refresh_comments=refresh_comments,
+                        refresh_existing=refresh_existing,
                     )
                     for t in targets
                 ]

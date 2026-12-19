@@ -116,6 +116,8 @@ R/
 
 ### 3.1 元数据对象
 
+B 站同步使用 `--refresh-existing` 时，已有 `.info.json` 按 BV 号刷新单集标题、非空简介及可用的播放、点赞和评论计数。分 P 保留分集标题。原文件路径不变，展示标题应读取文件内容。
+
 `.info.json` 由 yt-dlp 序列化，属于开放结构。示例保留主要字段，不能据此断言本地视频、字幕或封面已下载。
 
 ```json
@@ -595,7 +597,7 @@ UTF-8 文本，每行一个记录。视频文件通常是 `<extractor> <id>`。�
 | `targets[].downloaded`、`.failed` | int | 新保存和失败的任务数量。分 P、图片或多个文件可合计为一个候选项。 |
 | `targets[].dry_run`、`.errors` | bool、str[] | 演练标志、目标级错误文本。 |
 | `targets[].module_stats` | obj | 模块名到统计对象的映射。可能为空，特别是重试。 |
-| `module_stats.<模块>` | obj | 每项有四个整数 `discovered`、`already_archived`、`saved`、`failed`。键可为 `videos`、`profile`、`dynamics`、`articles`、`favorites`、`comments`、`circuit_breaker`。最后一项表示鉴权或风控中断。 |
+| `module_stats.<模块>` | obj | 每项有四个整数 `discovered`、`already_archived`、`saved`、`failed`。键可为 `videos`、`video_metadata`（使用 `--refresh-existing` 刷新的已有视频元数据）、`profile`、`dynamics`、`articles`、`favorites`、`comments`、`circuit_breaker`。最后一项表示鉴权或风控中断。 |
 
 `sync` 正常完成返回 0，加载配置或参数处理失败可返回 1，汇总出现失败返回 2，写锁冲突返回 3。退出码 2 时仍可能有成功落盘的文件。运行报告只提供汇总，无法列出每份新增文件。
 

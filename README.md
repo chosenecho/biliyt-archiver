@@ -53,7 +53,7 @@ biliyt search "关键词" -k subtitle,article   # 4) 离线全文检索
 | `biliyt init` | 生成 `config.yaml` 与 `cookies/` 目录 | `-c/--config`, `-f/--force` |
 | `biliyt check` | 检查依赖、配置、代理与 Cookie 文件，可选联网解析 YouTube 音视频流 | `-c/--config`, `--youtube-video VIDEO_ID` |
 | `biliyt probe` | 探查投稿列表与 B 站扩展内容（不下载） | `-c/--config`, `-t/--target`, `-p/--platform`, `-n/--limit`, `--show` |
-| `biliyt sync` | 增量视频同步、B 站扩展归档或失败重试 | `-c/--config`, `-t/--target`, `-p/--platform`, `-n/--limit`, `--only`, `--full`, `--refresh-comments`, `--dry-run`, `--retry-failed` |
+| `biliyt sync` | 增量视频同步、B 站扩展归档或失败重试 | `-c/--config`, `-t/--target`, `-p/--platform`, `-n/--limit`, `--only`, `--full`, `--refresh-existing`, `--refresh-comments`, `--dry-run`, `--retry-failed` |
 | `biliyt status` | 汇总各目标归档数、失败队列与最近运行摘要 | `-c/--config` |
 | `biliyt db stats` | 查看 `state/biliyt.db` 体积与各表行数 | `-c/--config` |
 | `biliyt db rebuild` | 从 `downloads/` 本地文件离线重建 SQLite 搜索索引 | `-c/--config`, `-t/--target`, `--reset` |
@@ -74,9 +74,14 @@ biliyt search "关键词" -k subtitle,article   # 4) 离线全文检索
 | 控制画质与字幕 | 在 `media` 中设置 `max_height`、`subtitle_langs` 和 `write_auto_subtitles`。B 站弹幕使用 `write_danmaku: true` |
 | 筛选投稿 | 用 `filters` 设置日期、时长和关键词。`recent_limit` 限制检查范围，`max_downloads` 限制新增下载数 |
 | 分批补历史视频 | `biliyt sync --only videos --full --limit 15` 全量探查，每批最多补 15 条 |
+| 每周刷新 B 站 | `biliyt sync -p bilibili --refresh-existing` 同时归档新增内容并刷新已有内容。用 `--only videos,dynamics,articles` 限定范围。|
 | 归档 B 站扩展内容 | 在 `platforms.bilibili.archive` 启用对应模块。收藏夹仅保存清单。用 `biliyt sync --only comments --refresh-comments` 刷新精选评论 |
 
 默认归档目录为 `downloads/<platform>/<target_id>/`。迁移时一并备份 `state/`，重建搜索索引无法恢复同步进度和失败队列。详见[存储结构](ARCHITECTURE.md#4-数据存储)。
+
+### 每周刷新已有内容
+
+`--refresh-existing` 关闭 B 站视频、动态和专栏的连续命中早停，扫描范围分别使用 `filters.recent_limit`、`archive.dynamics_limit` 和 `archive.articles_limit`。未设上限时可能扫描全部历史。视频刷新单独计入 `video_metadata`，只更新已有 `.info.json`。即使指定 `--only videos`，此模式下 `videos: false` 也不会下载新视频。动态、专栏按 ID 在原目录更新。刷新已有内容失败时查看本次报告并重跑同一命令。此选项不能与 `--full` 或 `--retry-failed` 同用，评论继续使用原刷新策略。
 
 ### 只存字幕，之后再补视频
 
