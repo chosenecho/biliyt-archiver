@@ -82,6 +82,7 @@ def local_ydl(sample_files):
     class Local(yt_dlp.YoutubeDL):
         calls = []
         probes = []
+        combined_only = False
         languages = ("zh", "en")
         feed = [{"id": "BVdemo", "url": url}]
 
@@ -90,6 +91,8 @@ def local_ydl(sample_files):
 
         def extract_info(self, source, *args, **kwargs):
             self.probes.append(source)
+            if source == url:
+                return {"id": "BVdemo", "title": "demo", "tags": ["sample"], "upload_date": "20260101"}
             return {"entries": self.feed}
 
         def download(self, urls):
@@ -101,7 +104,7 @@ def local_ydl(sample_files):
                 "formats": [
                     {"format_id": "audio", "url": audio.as_uri(), "ext": "m4a", "vcodec": "none", "acodec": "aac"},
                     {"format_id": "av", "url": video.as_uri(), "ext": "mp4", "vcodec": "mpeg4", "acodec": "aac"},
-                ],
+                ][1 if self.combined_only else 0:],
                 "subtitles": {lang: [{"ext": "srt", "data": f"1\n00:00:00,000 --> 00:00:01,000\n独立字幕{lang}\n"}]
                               for lang in self.languages} | {
                     "danmaku": [{"ext": "xml", "data": "<i><d>独立弹幕</d></i>"}],
@@ -110,6 +113,84 @@ def local_ydl(sample_files):
             return 0
 
     return Local
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("options,suffix", [
+    ({"write_audio": True}, ".m4a"),
+    ({"write_video": True}, ".mp4"),
+    ({"write_thumbnail": True}, ".jpg"),
+    ({"write_thumbnail": True, "convert_thumbnail": "png"}, ".png"),
+    ({"write_danmaku": True}, ".danmaku.xml"),
+    ({"write_subtitles": True, "subtitle_langs": ["zh"]}, ".zh.srt"),
+    ({"write_subtitles": True, "subtitle_langs": ["zh"], "subtitle_format": "vtt"}, ".zh.vtt"),
+])
+def test_repair_selected_empty_files(tmp_path, local_ydl, grouped, options, suffix):
+    target = target_for(tmp_path, **options)
+    root = target.download_dir
+    if grouped:
+        target.archive.layout = "grouped"
+        target = replace(target, temp_dir=tmp_path / "temp")
+        root /= "videos"
+    root.mkdir(parents=True)
+    stem = "2026-01-01 - demo [BVdemo]"
+    selected = root / (stem + suffix)
+    other = root / ("old [BVdemo]" + suffix)
+    unselected = root / (stem + ".en.srt")
+    saved = root / (stem + ".fr.srt")
+    saved.write_bytes(b"saved")
+    for path in (selected, other, unselected):
+        path.touch()
+    engine = SyncEngine(StateStore(target.state_dir), ydl_factory=local_ydl)
+    result = engine.sync_target(target, full=True)
+    assert result.downloaded == 1, result.errors
+    assert selected.stat().st_size
+    assert other.read_bytes() == unselected.read_bytes() == b""
+    assert saved.read_bytes() == b"saved"
+    assert engine.sync_target(target, full=True).already_archived == 1
+    assert len(local_ydl.calls) == 1
+
+
+def test_repair_refuses_conflicting_metadata(tmp_path, local_ydl):
+    target = target_for(tmp_path, write_video=True)
+    target.download_dir.mkdir(parents=True)
+    video = target.download_dir / "2026-01-01 - demo [BVdemo].mp4"
+    video.touch()
+    video.with_suffix(".info.json").write_text('{"id":"BVother"}')
+    engine = SyncEngine(StateStore(target.state_dir), ydl_factory=local_ydl)
+    assert engine.sync_target(target, full=True).failed == 1
+    assert video.read_bytes() == b""
+
+
+@pytest.mark.parametrize("existing", [None, "mp4", "m4a"])
+@pytest.mark.parametrize("separate_temp", [False, True])
+def test_extract_combined_audio(tmp_path, local_ydl, sample_files, existing, separate_temp):
+    local_ydl.combined_only = True
+    target = target_for(tmp_path, write_audio=True)
+    if separate_temp:
+        target = replace(target, temp_dir=tmp_path / "temp")
+    target.download_dir.mkdir(parents=True)
+    video = target.download_dir / "2026-01-01 - demo [BVdemo].mp4"
+    audio = video.with_suffix(".m4a")
+    if existing == "mp4":
+        shutil.copyfile(sample_files[0], video)
+    elif existing == "m4a":
+        audio.write_bytes(b"existing audio")
+
+    engine = SyncEngine(StateStore(target.state_dir), ydl_factory=local_ydl)
+    result = engine.sync_target(target)
+    assert not result.failed, result.errors
+    if existing == "mp4":
+        assert video.read_bytes() == sample_files[0].read_bytes()
+    else:
+        assert not video.exists()
+    if existing == "m4a":
+        assert audio.read_bytes() == b"existing audio"
+    else:
+        assert streams(audio) == {"audio"}
+    if target.temp_dir:
+        assert not list(target.temp_dir.rglob("*.mp4"))
+    assert engine.sync_target(target).already_archived == 1
 
 
 @pytest.mark.parametrize("grouped", [False, True])
@@ -303,6 +384,52 @@ def test_retry_existing_danmaku_and_subtitle_restores_progress(tmp_path, local_y
     assert [p.stat().st_mtime_ns for p in (xml, sub)] == stamps
 
 
+@pytest.mark.parametrize("source,pattern", [("123", "all"), ("@demo", "zh|en")])
+def test_backfill_preserves_converted_subtitles(tmp_path, local_ydl, source, pattern):
+    t = target_for(tmp_path, source=source, write_subtitles=True, subtitle_langs=[pattern], subtitle_format="vtt")
+    state = StateStore(t.state_dir)
+    engine = SyncEngine(state, ydl_factory=local_ydl)
+    local_ydl.languages = ("zh",)
+    assert engine.sync_target(t).downloaded == 1
+    original, = t.download_dir.glob("*.zh.vtt")
+    original.write_bytes(b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nOriginal\n")
+    snapshot = original.read_bytes(), original.stat().st_mtime_ns
+    local_ydl.languages = ("zh", "en")
+    assert engine.sync_target(t, full=True).downloaded == 1
+    en, = t.download_dir.glob("*.en.vtt")
+    assert "独立字幕en" in en.read_text(encoding="utf-8")
+    assert (original.read_bytes(), original.stat().st_mtime_ns) == snapshot
+    result = engine.sync_target(t, full=True, limit_override=1)
+    assert not result.downloaded and not result.failed
+    state.record_failure(target_id=t.id, platform=t.platform.value, url=local_ydl.feed[0]["url"],
+                         video_id="BVdemo", error="interrupted")
+    retry, = engine.retry_failed({t.id: t})
+    assert not retry.failed and not retry.downloaded and not state.load_failed()
+    assert (original.read_bytes(), original.stat().st_mtime_ns) == snapshot
+
+
+@pytest.mark.parametrize("with_metadata", [True, False])
+def test_local_audio_backfill_respects_filters(tmp_path, local_ydl, with_metadata):
+    t = target_for(tmp_path, write_video=True, write_info_json=with_metadata)
+    engine = SyncEngine(StateStore(t.state_dir), ydl_factory=local_ydl)
+    assert engine.sync_target(t).downloaded == 1
+    video, = t.download_dir.glob("*.mp4")
+    audio = video.with_suffix(".m4a")
+    t.media.write_audio = True
+    t.filters.include_keywords = ["not-in-title-or-tags"]
+    result = engine.sync_target(t, full=True)
+    assert result.filtered_out == 1 and not result.downloaded and not audio.exists()
+    t.filters.include_keywords = ["demo" if with_metadata else "sample"]
+    t.filters.date_after = "20260102"
+    engine.state.record_failure(target_id=t.id, platform=t.platform.value, url=local_ydl.feed[0]["url"],
+                                video_id="BVdemo", error="interrupted")
+    retry, = engine.retry_failed({t.id: t})
+    assert retry.filtered_out == 1 and not retry.failed and not audio.exists()
+    t.filters.date_after = None
+    assert engine.sync_target(t, full=True).downloaded == 1
+    assert streams(audio) == {"audio"} and len(local_ydl.calls) == 1
+
+
 def test_retry_mixed_tracks_keeps_failure_if_indexing_fails(tmp_path, local_ydl, monkeypatch):
     t = target_for(tmp_path, write_subtitles=True, write_danmaku=True)
     local_ydl.languages = ("zh-Hans",)
@@ -355,4 +482,5 @@ targets:
     local_ydl.probes.clear()
     repeat = runner.invoke(app, [*cmd, "-t", "info"])
     assert repeat.exit_code == 0, repeat.output
-    assert local_ydl.probes == [info_source] and len(local_ydl.calls) == 2
+    assert local_ydl.probes == [info_source, "https://www.bilibili.com/video/BVdemo"]
+    assert len(local_ydl.calls) == 2

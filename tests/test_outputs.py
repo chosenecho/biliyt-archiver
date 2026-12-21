@@ -13,6 +13,22 @@ from biliyt.outputs import LocalFiles
 from biliyt.state import StateStore
 
 
+def test_playlist_metadata_does_not_identify_sibling_files(tmp_path):
+    target = target_for(tmp_path)
+    root = target.download_dir
+    root.mkdir(parents=True)
+    for vid in ("BVdemo", "BVdemo_p1", "BVdemo_p2"):
+        (root / f"demo [{vid}].info.json").write_text('{"_type":"playlist","id":"BVdemo"}')
+    video = root / "demo [BVdemo_p1].mp4"
+    video.write_bytes(b"saved")
+    local = LocalFiles(target, set())
+    assert local.playlists == {"BVdemo"}
+    assert local.files.keys() == {"BVdemo_p1"}
+    assert local.files["BVdemo_p1"].info is None
+    assert local.files["BVdemo_p1"].video == video
+    assert local.parts == {"BVdemo": {1}}
+
+
 def test_subtitle_prefers_exact_metadata_stem(tmp_path):
     target = target_for(tmp_path, write_subtitles=True, subtitle_langs=["en", "zh-Hans"])
     root = target.download_dir

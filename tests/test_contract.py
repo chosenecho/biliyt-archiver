@@ -105,7 +105,8 @@ def test_lossy_restore_is_rejected(sample, tmp_path):
         assert name in str(exc.value)
 
 
-def test_legacy_comment_bundle_without_carrier_fields(sample, tmp_path):
+@pytest.mark.parametrize("damaged", [False, True])
+def test_legacy_comment_bundle_without_carrier_fields(sample, tmp_path, damaged):
     # Historical sidecars rely on the adjacent post for carrier information.
     bili, _ = targets(sample, tmp_path)
     post = next(sample.rglob("article.json"))
@@ -114,11 +115,18 @@ def test_legacy_comment_bundle_without_carrier_fields(sample, tmp_path):
     for key in ("carrier_kind", "carrier_title", "source_url", "up_uid"):
         del bundle[key]
     sidecar.write_text(json.dumps(bundle), encoding="utf-8")
+    if damaged:
+        post.write_bytes(b"{")
+    original = post.read_bytes(), sidecar.read_bytes()
     with ArchiveDB(tmp_path / "legacy.db") as db:
-        errors = []
         for _ in range(2):
+            errors = []
             rebuild_target_from_disk(db, bili, errors=errors)
-            assert not errors
+            if damaged:
+                assert len(errors) == 1 and str(post) in errors[0]
+            else:
+                assert not errors
+            assert (post.read_bytes(), sidecar.read_bytes()) == original
             hits = [hit for hit in db.search("UP主亲自回复") if hit.item_id == "article:987654:201"]
             assert [hit.local_path for hit in hits] == [sidecar.relative_to(bili.download_dir).as_posix()]
             assert db.stats()["counts"]["comments"] == 28

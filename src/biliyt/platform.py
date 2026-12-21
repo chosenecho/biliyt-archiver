@@ -12,6 +12,10 @@ class Platform(str, Enum):
     YOUTUBE = "youtube"
 
 
+def is_playlist(info: dict) -> bool:
+    return info.get("_type") in ("playlist", "multi_video") or info.get("entries") is not None
+
+
 _YOUTUBE_CHANNEL_ID_RE = re.compile(r"^UC[A-Za-z0-9_-]{22}$")
 _YOUTUBE_HANDLE_RE = re.compile(r"^@[A-Za-z0-9._-]{2,}$")
 _BILIBILI_UID_RE = re.compile(r"^(?:(?:uid|bili):)?(\d{1,20})$", re.IGNORECASE)

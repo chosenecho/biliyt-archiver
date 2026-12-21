@@ -261,6 +261,58 @@ def test_rebuild_from_disk_and_cli_commands(tmp_path: Path) -> None:
     assert "闭环要件" in res_search.output
 
 
+@pytest.mark.parametrize("info", [{}, {"_type": "playlist", "id": "PL123"}, {"entries": [], "id": "PL123"}])
+def test_unusable_video_metadata_leaves_subtitle_independent(tmp_path: Path, info: dict) -> None:
+    cfg = AppConfig(targets=[TargetConfig(id="demo", source="42")])
+    target = resolve_target(cfg, cfg.targets[0], tmp_path)
+    root = target.download_dir
+    root.mkdir(parents=True)
+    (root / "A.info.json").write_text(json.dumps(info), encoding="utf-8")
+    (root / "A.zh.srt").write_text("独立字幕", encoding="utf-8")
+    errors = []
+    with ArchiveDB(target.state_dir / "biliyt.db") as db:
+        counts = rebuild_target_from_disk(db, target, errors=errors)
+        assert counts["videos"] == 0 and counts["subtitles"] == 1
+        hit, = db.search("独立字幕", kinds={"subtitle"})
+        assert hit.local_path == "A.zh.srt" and not hit.source_url
+        if info:
+            assert not errors
+        else:
+            assert len(errors) == 1 and "A.info.json" in errors[0]
+
+
+@pytest.mark.parametrize(("carrier", "comment", "kind", "rtype", "valid"), [
+    ("A.info.json", "A.comments.json", "video", 1, {"id": "A"}),
+    ("dynamics/1/dynamic.json", "dynamics/1/comments.json", "dynamic", 17, {"id_str": "1"}),
+    ("articles/1/article.json", "articles/1/comments.json", "article", 12, {"cv_id": "1"}),
+])
+def test_comments_indexed_once_even_with_damaged_carrier(
+    tmp_path: Path, carrier: str, comment: str, kind: str, rtype: int, valid: dict,
+) -> None:
+    cfg = AppConfig(targets=[TargetConfig(id="demo", source="42")])
+    target = resolve_target(cfg, cfg.targets[0], tmp_path)
+    path = target.download_dir / carrier
+    path.parent.mkdir(parents=True)
+    bundle = {
+        "type": rtype, "oid": "45", "carrier_kind": kind, "carrier_title": "sample",
+        "source_url": "https://example.com/item", "up_uid": 42,
+        "top": [{"rpid": 1, "content": {"message": "独立评论"}}],
+    }
+    (target.download_dir / comment).write_text(json.dumps(bundle), encoding="utf-8")
+    with ArchiveDB(target.state_dir / "biliyt.db") as db:
+        for data in ("{", json.dumps(valid)):
+            path.write_text(data, encoding="utf-8")
+            errors = []
+            counts = rebuild_target_from_disk(db, target, errors=errors)
+            assert counts["comments"] == 1
+            hit, = db.search("独立评论", kinds={"comment"})
+            assert hit.local_path == comment and hit.source_url == bundle["source_url"]
+            if data == "{":
+                assert len(errors) == 1 and str(path) in errors[0]
+            else:
+                assert not errors
+
+
 def test_independent_files_survive_rebuild(tmp_path: Path) -> None:
     cfg = AppConfig(targets=[TargetConfig(id="demo", source="42")])
     target = resolve_target(cfg, cfg.targets[0], tmp_path)

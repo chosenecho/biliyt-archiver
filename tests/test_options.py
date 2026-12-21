@@ -34,6 +34,11 @@ def test_build_format_options() -> None:
     assert "ext:mp4:m4a" in sort_order
 
 
+def test_audio_prefers_separate_stream_before_combined() -> None:
+    media = MediaConfig(write_audio=True, write_video=False)
+    assert build_format_options(media) == ("bestaudio/best", [])
+
+
 def test_detect_js_runtimes_prefers_deno_then_node(monkeypatch) -> None:
     monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/node" if name == "node" else None)
     assert detect_js_runtimes("auto") == {"node": {"path": "/usr/bin/node"}}

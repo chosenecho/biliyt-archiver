@@ -31,6 +31,9 @@ class _FakeYDL:
         return None
 
     def extract_info(self, url: str, download: bool = False) -> dict[str, Any]:
+        if url.startswith("https://www.bilibili.com/video/"):
+            vid = url.rsplit("/", 1)[-1]
+            return next((entry for entry in self.feed if entry.get("id") == vid), {"id": vid})
         limit = self.opts.get("playlistend")
         entries = self.feed[:limit] if limit else self.feed
         return {"entries": entries}
@@ -149,6 +152,56 @@ def test_partial_bilibili_retry_and_full_refresh(tmp_path):
                          video_id="BVdemo", error="failed")
     assert engine.retry_failed(targets)[0].downloaded == 1
     assert downloads[-1] == base + "?p=4" and probes == [] and not store.load_failed()
+
+
+@pytest.mark.parametrize("previous", ["playlist", "video"])
+def test_backfill_detects_parts_with_only_base_metadata(tmp_path, previous):
+    import json
+
+    from test_media import target_for
+
+    t = target_for(tmp_path, write_info_json=True)
+    store = StateStore(t.state_dir)
+    base = "https://www.bilibili.com/video/BVdemo"
+    t.download_dir.mkdir(parents=True)
+    info = t.download_dir / "demo [BVdemo].info.json"
+    info.write_text(json.dumps({"id": "BVdemo", "_type": previous}))
+    before = info.read_bytes()
+    if previous == "playlist":
+        store.record_failure(target_id=t.id, platform="bilibili", url=base, video_id="BVdemo", error="P1 failed")
+    else:
+        store.append_archive_entries(t.id, ["bilibili BVdemo"])
+    downloads = []
+
+    class Parts(_FakeYDL):
+        def extract_info(self, url, download=False):
+            if url == t.url:
+                return {"entries": [{"id": "BVdemo", "url": base}]}
+            assert url == base
+            return {"entries": [{"url": f"{base}?p={n}"} for n in (1, 2)]}
+
+        def download(self, urls):
+            url, = urls
+            downloads.append(url)
+            vid = "BVdemo_p" + url.split("?p=")[1]
+            path = t.download_dir / f"demo [{vid}].info.json"
+            path.write_text(json.dumps({"id": vid}))
+            self.opts["postprocessor_hooks"][0]({
+                "status": "finished", "postprocessor": "MoveFiles",
+                "info_dict": {"id": vid, "filepath": str(path), "infojson_filename": str(path)},
+            })
+            return 0
+
+    engine = SyncEngine(store, ydl_factory=lambda opts: Parts(opts, [], set()))
+    if previous == "playlist":
+        result, = engine.retry_failed({t.id: t})
+    else:
+        assert engine.sync_target(t).already_archived == 1
+        result = engine.sync_target(t, full=True)
+    assert result.downloaded == 1 and not result.failed and not store.load_failed()
+    assert {"BVdemo_p1", "BVdemo_p2"} <= store.read_archive_video_ids(t.id)
+    assert engine.sync_target(t, full=True).already_archived == 1
+    assert downloads == [base + "?p=1", base + "?p=2"] and info.read_bytes() == before
 
 
 def test_sync_and_retry_failed_flow(tmp_path: Path) -> None:

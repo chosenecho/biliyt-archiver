@@ -19,9 +19,9 @@ from yt_dlp.postprocessor.ffmpeg import FFmpegSubtitlesConvertorPP
 
 from .bilibili.archiver import BilibiliArchiver, ExtendedProbeSummary
 from .config import ResolvedTarget
-from .options import build_daterange, build_download_opts, build_probe_opts, evaluate_video_filters
-from .outputs import SUBS, VIDEO, Files, LocalFiles, RepairEmptyInfoPP, requested
-from .platform import Platform
+from .options import ExtractM4APP, build_daterange, build_download_opts, build_probe_opts, evaluate_video_filters
+from .outputs import SUBS, VIDEO, Files, LocalFiles, RepairEmptyFilesPP, requested
+from .platform import Platform, is_playlist
 from .state import RunReport, StateStore, TargetRunSummary
 
 
@@ -134,26 +134,29 @@ def _without_subtitles(opts: dict[str, Any]) -> dict[str, Any]:
     return fallback
 
 
-class _BiliSubtitleSelectionPP(PostProcessor):
-    """Keep the danmaku switch independent of yt-dlp's default and wildcard languages."""
+class _SubtitleSelectionPP(PostProcessor):
+    """Filter concrete tracks after yt-dlp expands language patterns, before writing."""
 
-    def __init__(self, write_danmaku: bool):
+    def __init__(self, write_danmaku: bool | None, existing: Files | None):
         super().__init__()
         self.write_danmaku = write_danmaku
+        self.existing = existing
 
     def run(self, info):
         tracks = info.get("subtitles") or {}
-        if not tracks.get("danmaku"):
-            return [], info
         selected = dict(info.get("requested_subtitles") or {})
-        if not self.get_param("subtitleslangs") and "danmaku" in selected:
-            # Without a language list yt-dlp can choose XML as the default subtitle.
-            normal = {k: v for k, v in tracks.items() if k != "danmaku"}
-            selected = self._downloader.process_subtitles(info["id"], normal, info.get("automatic_captions")) or {}
-        if self.write_danmaku:
-            selected["danmaku"] = tracks["danmaku"][-1]
-        else:
-            selected.pop("danmaku", None)
+        if self.write_danmaku is not None and tracks.get("danmaku"):
+            if not self.get_param("subtitleslangs") and "danmaku" in selected:
+                # Without a language list yt-dlp can choose XML as the default subtitle.
+                normal = {k: v for k, v in tracks.items() if k != "danmaku"}
+                selected = self._downloader.process_subtitles(info["id"], normal, info.get("automatic_captions")) or {}
+            if self.write_danmaku:
+                selected["danmaku"] = tracks["danmaku"][-1]
+            else:
+                selected.pop("danmaku", None)
+        if self.existing:
+            for lang in self.existing.subtitles:
+                selected.pop(lang, None)
         info["requested_subtitles"] = selected
         return [], info
 
@@ -288,7 +291,7 @@ class SyncEngine:
                     item = entry_type(url, video_id, title, status, reason, duration, upload_date)
                     if isinstance(item, _PlannedEntry):
                         total = _expected_part_count(entry) if target.platform == Platform.BILIBILI else None
-                        self._plan_files(target, item, local, total)
+                        self._plan_files(target, item, local, total, check_single=full and raw_entries is not None)
                     result.entries.append(item)
                     if early_stop_after is not None and consecutive_archived >= early_stop_after:
                         result.early_stopped = True
@@ -299,18 +302,24 @@ class SyncEngine:
 
         return result
 
-    def _multipart_total(self, target: ResolvedTarget, url: str) -> int:
-        # A creator feed usually has only the BV id. The largest saved P is
-        # merely a lower bound, even if every preceding part is present.
+    def _video_detail(self, target: ResolvedTarget, url: str) -> dict[str, Any]:
         logger = _CaptureLogger()
         opts = build_probe_opts(target, full=True, logger=logger)
         opts["ignoreerrors"] = False
         with self._ydl_factory(opts) as ydl:
             info = ydl.extract_info(url, download=False) or {}
-            entries = list(info.get("entries") or [])
+            if info.get("entries") is not None:
+                info["entries"] = list(info["entries"])
+        if logger.errors or not info:
+            raise ValueError("; ".join(logger.errors) or "无法获取作品详情")
+        return info
+
+    @staticmethod
+    def _multipart_total(info: dict[str, Any]) -> int:
+        entries = info.get("entries") or []
         # yt-dlp may fall back to a single video if pagelist fails.
-        if (logger.errors or len(entries) < 2 or (_expected_part_count(info) or len(entries)) != len(entries)):
-            raise ValueError("; ".join(logger.errors) or "分 P 列表缺失或不完整")
+        if len(entries) < 2 or (_expected_part_count(info) or len(entries)) != len(entries):
+            raise ValueError("分 P 列表缺失或不完整")
         for number, entry in enumerate(entries, 1):
             if not isinstance(entry, dict):
                 raise ValueError(f"无效的分 P 条目 P{number}")
@@ -319,31 +328,73 @@ class SyncEngine:
                 raise ValueError(f"分 P 列表缺失 P{number}")
         return len(entries)
 
-    def _plan_files(self, target: ResolvedTarget, item: _PlannedEntry, local: LocalFiles, total: int | None = None) -> None:
+    def _plan_files(self, target: ResolvedTarget, item: _PlannedEntry, local: LocalFiles,
+                    total: int | None = None, *, check_single: bool = False) -> None:
         if not item.video_id or item.status == "filtered":
             return
+        detail = None
         if target.platform == Platform.BILIBILI:
             page = parse_qs(urlsplit(item.url).query).get("p", [""])[-1]
             if page.isdecimal():
                 if not item.video_id.endswith(f"_p{page}"):
                     item.video_id += f"_p{page}"
                 total = None
-            if total is None and item.video_id in local.parts:
+            known_multi = item.video_id in local.parts or item.video_id in local.playlists
+            if not page and total is None and (known_multi or (check_single and item.video_id in local.files)):
                 try:
-                    total = self._multipart_total(target, item.url)
+                    detail = self._video_detail(target, item.url)
+                    if known_multi or is_playlist(detail) or detail.get("id") != item.video_id:
+                        total = self._multipart_total(detail)
                 except Exception as exc:
                     item.plan_error = item.reason = f"{item.video_id} 无法核对分 P: {exc}"
                     return
         descriptions = []
+        skipped = []
         for key, number in local.candidates(item.video_id, total):
             files = local.files.get(key, Files())
-            needs = requested(files.missing(target.media), target.platform)
+            missing = files.missing(target.media)
+            needs = requested(missing, target.platform)
             if needs:
                 url = f"{item.url.split('?')[0]}?p={number}" if number else item.url
+                if files.video and missing.write_audio:
+                    try:
+                        reason = self._audio_filter(target, url, files, detail if not number else None)
+                    except Exception as exc:
+                        item.plan_error = item.reason = f"{key} 无法核对音频筛选条件: {exc}"
+                        return
+                    if reason:
+                        skipped.append(f"{key}: {reason}")
+                        continue
                 item.parts.append((key, url, files))
                 descriptions.append(f"{key}: {', '.join(needs)}")
-        item.status = "pending" if item.parts else "archived"
-        item.reason = " / ".join(descriptions) or "已齐全"
+        item.status = "pending" if item.parts else "filtered" if skipped else "archived"
+        item.reason = " / ".join(descriptions or skipped) or "已齐全"
+
+    def _audio_filter(self, target: ResolvedTarget, url: str, files: Files, detail: dict | None) -> str | None:
+        # Local extraction bypasses yt-dlp's final match_filter and date check.
+        filters = target.filters
+        dates = build_daterange(filters)
+        if not (dates or filters.include_keywords or filters.exclude_keywords or filters.skip_shorts
+                or filters.skip_live or filters.min_duration or filters.max_duration or filters.min_views):
+            return None
+        info = None
+        if files.info:
+            try:
+                info = json.loads(files.info.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pass
+        if not isinstance(info, dict):
+            info = {}
+        if detail:
+            info.update(detail)
+        elif (not info or (dates and not info.get("upload_date"))
+              or (filters.min_views and info.get("view_count") is None)
+              or ((filters.min_duration or filters.max_duration) and info.get("duration") is None)
+              or ((filters.include_keywords or filters.exclude_keywords) and not {"title", "tags"} <= info.keys())):
+            info.update(self._video_detail(target, url))
+        if dates and info.get("upload_date") and info["upload_date"] not in dates:
+            return f"发布日期不在范围内 ({info['upload_date']})"
+        return evaluate_video_filters(info, filters, target.platform)
 
     def _sync_item(self, target: ResolvedTarget, item: ProbeEntry) -> tuple[str, str]:
         if isinstance(item, _PlannedEntry) and item.plan_error:
@@ -399,14 +450,17 @@ class SyncEngine:
         def download(options: dict[str, Any]) -> None:
             with self._ydl_factory(options) as ydl:
                 if hasattr(ydl, "add_post_processor"):
-                    if target.platform == Platform.BILIBILI and media.write_subtitles and options.get("writesubtitles"):
-                        ydl.add_post_processor(_BiliSubtitleSelectionPP(media.write_danmaku), when="video")
-                        if media.write_danmaku:
+                    if media.write_audio and not media.write_video:
+                        ydl.add_post_processor(ExtractM4APP(ydl), when="post_process")
+                    if media.write_subtitles and options.get("writesubtitles"):
+                        danmaku = media.write_danmaku if target.platform == Platform.BILIBILI else None
+                        ydl.add_post_processor(_SubtitleSelectionPP(danmaku, existing), when="video")
+                        if danmaku:
                             ydl.add_post_processor(_DetachDanmakuPP(), when="before_dl")
                             if media.subtitle_format != "original":
                                 ydl.add_post_processor(FFmpegSubtitlesConvertorPP(ydl, media.subtitle_format), when="before_dl")
-                    if existing is not None and media.write_info_json and video_id and hasattr(ydl, "prepare_filename"):
-                        ydl.add_post_processor(RepairEmptyInfoPP(target, video_id), when="video")
+                    if existing is not None and video_id and hasattr(ydl, "prepare_filename"):
+                        ydl.add_post_processor(RepairEmptyFilesPP(target, video_id), when="video")
                     ydl.add_post_processor(_CollectInfoJsonPP(info_files.append), when="after_move")
                 ydl.download([url])
 
@@ -794,7 +848,9 @@ class SyncEngine:
                         local = LocalFiles(target, self.state.read_archive_video_ids(tid))
                     item = _PlannedEntry(rec.url, rec.video_id, rec.title or "", "pending")
                     self._plan_files(target, item, local)
-                    if item.status == "archived":
+                    if item.status == "filtered":
+                        outcome, detail = "filtered", item.reason
+                    elif item.status == "archived":
                         outcome, detail = "filtered", "已齐全或未选择"
                     else:
                         outcome, detail = self._sync_item(target, item)

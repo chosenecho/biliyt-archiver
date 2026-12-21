@@ -15,7 +15,7 @@ from typing import Any
 from .bilibili.identifiers import bv_to_av
 from .bilibili.render import format_unix_date, format_unix_ts
 from .config import ResolvedTarget
-from .platform import Platform, extract_bilibili_uid
+from .platform import Platform, extract_bilibili_uid, is_playlist
 
 SCHEMA_VERSION = 2
 
@@ -1164,7 +1164,7 @@ def index_subtitle_file(
         if sibling.is_file():
             try:
                 value = json.loads(sibling.read_text(encoding="utf-8"))
-                if isinstance(value, dict):
+                if isinstance(value, dict) and not is_playlist(value):
                     info = value
             except (OSError, ValueError):
                 pass  # A damaged metadata file must not hide usable subtitles.
@@ -1246,6 +1246,10 @@ def index_video_info_file(
         info = json.loads(info_file.read_text(encoding="utf-8", errors="ignore"))
         if not isinstance(info, dict):
             raise ValueError(f"Metadata must be a JSON object: {info_file.name}")
+        if is_playlist(info):
+            return False
+        if not (info.get("id") or info.get("display_id")):
+            raise ValueError("Video metadata lacks id or display_id")
     except Exception as exc:
         if errors is not None:
             errors.append(f"{info_file}: {exc}")
@@ -1369,6 +1373,7 @@ def rebuild_target_from_disk(
     # 2. Videos & sibling video comments
     subtitles: dict[Path, list[Path]] = {}
     indexed_subtitles: set[Path] = set()
+    attempted_comments: set[Path] = set()
     with db._conn:
         for i, info_file in enumerate(sorted(root.rglob("*.info.json"))):
             if i and i % 128 == 0:
@@ -1390,6 +1395,7 @@ def rebuild_target_from_disk(
                 info = json.loads(info_file.read_text(encoding="utf-8", errors="ignore"))
                 vid = str(info.get("id") or info.get("display_id") or "")
                 aid = str(info.get("aid") or bv_to_av(vid) or "")
+                attempted_comments.add(comments_file)
                 counts["comments"] += _index_comment_bundle(
                     db,
                     target=target,
@@ -1430,13 +1436,16 @@ def rebuild_target_from_disk(
                 comments_file = dyn_file.with_name("comments.json")
                 if comments_file.is_file():
                     basic = item.get("basic") or {}
+                    default_oid = str(basic.get("comment_id_str") or dyn_id)
+                    default_rtype = int(basic.get("comment_type") or 17)
+                    attempted_comments.add(comments_file)
                     counts["comments"] += _index_comment_bundle(
                         db,
                         target=target,
                         comment_file=comments_file,
                         carrier_kind="dynamic",
-                        default_oid=str(basic.get("comment_id_str") or dyn_id),
-                        default_rtype=int(basic.get("comment_type") or 17),
+                        default_oid=default_oid,
+                        default_rtype=default_rtype,
                         carrier_title=f"动态 {dyn_id}",
                         source_url=f"https://t.bilibili.com/{dyn_id}",
                         up_uid=up_uid,
@@ -1470,6 +1479,7 @@ def rebuild_target_from_disk(
                 counts["articles"] += 1
                 comments_file = art_file.with_name("comments.json")
                 if comments_file.is_file():
+                    attempted_comments.add(comments_file)
                     counts["comments"] += _index_comment_bundle(
                         db,
                         target=target,
@@ -1490,18 +1500,14 @@ def rebuild_target_from_disk(
             if path not in indexed_subtitles and index_subtitle_file(db, target, path, errors=errors):
                 indexed_subtitles.add(path)
             continue
-        if path.suffix.lower() != ".json":
+        if path.suffix.lower() != ".json" or path in attempted_comments:
             continue
         if path.parent == root / "comments":
             kind = ""
         elif path.name.endswith(".comments.json"):
-            if path.with_name(path.name.removesuffix(".comments.json") + ".info.json").is_file():
-                continue
             kind = "video"
         elif path.name == "comments.json" and path.parent.parent in (dyn_root, art_root):
             kind = "dynamic" if path.parent.parent == dyn_root else "article"
-            if path.with_name(kind + ".json").is_file():
-                continue
         else:
             continue
         try:

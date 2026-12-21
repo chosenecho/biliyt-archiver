@@ -9,9 +9,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from yt_dlp.postprocessor.common import PostProcessor
+from yt_dlp.utils import determine_ext, replace_extension, subtitles_filename
 
 from .config import MediaConfig, ResolvedTarget
-from .platform import Platform
+from .platform import Platform, is_playlist
 
 VIDEO = {".mp4", ".mkv", ".webm", ".flv", ".mov", ".avi"}
 AUDIO = {".m4a", ".mp3", ".opus", ".ogg", ".mka", ".wav", ".flac", ".aac"}
@@ -91,34 +92,90 @@ def _filename_id(stem: str, pattern: re.Pattern | None) -> str | None:
     return None
 
 
-class RepairEmptyInfoPP(PostProcessor):
-    """Run after filtering, before yt-dlp skips existing metadata."""
+class RepairEmptyFilesPP(PostProcessor):
+    """Run after track selection, before yt-dlp skips existing outputs."""
 
     def __init__(self, target: ResolvedTarget, video_id: str):
         super().__init__()
         self.target = target
         self.video_id = video_id
 
-    def run(self, info):
-        name = self._downloader.prepare_filename(info, "infojson")
-        if not name or self.get_param("simulate") or not self.get_param("writeinfojson"):
-            return [], info
-        path = Path(name)
+    def _selected(self, info):
+        prepare = self._downloader.prepare_filename
+        ext = info.get("ext")
+        temp = prepare(info, "temp")
+
+        def bases(kind):
+            final = prepare(info, kind)
+            if final:
+                yield final
+                if temp and temp != final:
+                    yield temp
+
+        if self.get_param("writeinfojson") and (name := prepare(info, "infojson")):
+            yield Path(name), ".info.json", "元数据"
+        if not self.get_param("skip_download"):
+            for base in bases(""):
+                path = Path(base)
+                if path.suffix.lower() in VIDEO | AUDIO:
+                    yield path, path.suffix.lower(), "媒体"
+                if self.target.media.write_audio and not self.target.media.write_video and path.suffix != ".m4a":
+                    yield Path(replace_extension(base, "m4a", ext)), ".m4a", "音频"
+        if self.get_param("writethumbnail"):
+            for base in bases("thumbnail"):
+                converted = self.target.media.convert_thumbnail
+                if converted != "none" and info.get("thumbnails"):
+                    yield Path(replace_extension(base, converted, ext)), "." + converted, "封面"
+                for thumb in info.get("thumbnails") or []:
+                    fmt = thumb.get("ext") or determine_ext(thumb["url"], "jpg")
+                    if "." + fmt.lower() in IMAGES:
+                        yield Path(replace_extension(base, fmt, ext)), "." + fmt.lower(), "封面"
+        if self.get_param("writesubtitles") or self.get_param("writeautomaticsub"):
+            for base in bases("subtitle"):
+                for lang, track in (info.get("requested_subtitles") or {}).items():
+                    formats = {track["ext"]}
+                    if lang != "danmaku" and self.target.media.subtitle_format != "original":
+                        formats.add(self.target.media.subtitle_format)
+                    for fmt in formats:
+                        if "." + fmt in SUBS or (lang, fmt) == ("danmaku", "xml"):
+                            yield Path(subtitles_filename(base, lang, fmt, ext)), "sub:" + lang, "字幕"
+
+    def _owned(self, path: Path, expected: str) -> bool:
+        stem, kind = _split(path)
+        pattern = _id_pattern(self.target.filename_template)
+        match = pattern and pattern.fullmatch(stem)
+        if (kind != expected or not match or match[1] != self.video_id
+                or not path.resolve().is_relative_to(self.target.download_dir.resolve())):
+            return False
+        # Metadata takes precedence during scans. Don't discard an empty file
+        # whose sibling identifies a different item, even if the title matches.
+        metadata = path.with_name(stem + ".info.json")
+        if metadata.is_file() and metadata.stat().st_size:
+            try:
+                data = json.loads(metadata.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return False
+            return isinstance(data, dict) and data.get("id") == self.video_id
+        return True
+
+    def _repair(self, info, path, expected, label):
         try:
             status = path.lstat()
         except FileNotFoundError:
-            return [], info
+            return
         if not stat.S_ISREG(status.st_mode):
-            raise RuntimeError(f"元数据路径不是普通文件，未修改: {path}")
+            raise RuntimeError(f"{label}路径不是普通文件，未修改: {path}")
         if not status.st_size:
-            stem, kind = _split(path)
-            if (kind != ".info.json" or info.get("id") != self.video_id
-                    or _filename_id(stem, _id_pattern(self.target.filename_template)) != self.video_id
-                    or not path.resolve().is_relative_to(self.target.download_dir.resolve())):
-                raise RuntimeError(f"无法确认空元数据文件归属，未修改: {path}")
+            if info.get("id") != self.video_id or not self._owned(path, expected):
+                raise RuntimeError(f"无法确认空{label}文件归属，未修改: {path}")
             if path.lstat() != status:
-                raise RuntimeError(f"元数据文件已变化，未修改: {path}")
+                raise RuntimeError(f"{label}文件已变化，未修改: {path}")
             path.unlink()
+
+    def run(self, info):
+        if not self.get_param("simulate"):
+            for path, expected, label in self._selected(info):
+                self._repair(info, path, expected, label)
         return [], info
 
 
@@ -126,6 +183,7 @@ class LocalFiles:
     def __init__(self, target: ResolvedTarget, archived: set[str]):
         self.files: dict[str, Files] = {}
         self.parts: dict[str, set[int]] = {}
+        self.playlists: set[str] = set()
         pattern = _id_pattern(target.filename_template)
         self.unmatched = 0
         groups: dict[tuple[Path, str], dict[str, Path]] = {}
@@ -143,7 +201,14 @@ class LocalFiles:
                 try:
                     data = json.loads(info.read_text(encoding="utf-8"))
                     if isinstance(data, dict):
-                        item_id = data.get("id")
+                        if is_playlist(data):
+                            if playlist_id := data.get("id"):
+                                self.playlists.add(str(playlist_id))
+                            info = None
+                            if len(paths) == 1:
+                                continue
+                        else:
+                            item_id = data.get("id")
                 except (OSError, ValueError):
                     pass
             if not item_id:

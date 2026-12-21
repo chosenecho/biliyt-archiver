@@ -10,10 +10,24 @@ from pathlib import Path
 from typing import Any, Callable
 
 from yt_dlp.networking.impersonate import ImpersonateTarget
+from yt_dlp.postprocessor.ffmpeg import FFmpegExtractAudioPP
 from yt_dlp.utils import DateRange, parse_filesize
 
 from .config import FilterConfig, MediaConfig, ResolvedTarget
 from .platform import Platform
+
+
+class ExtractM4APP(FFmpegExtractAudioPP):
+    """Only let yt-dlp delete a source it actually downloaded for this item."""
+
+    def __init__(self, downloader):
+        super().__init__(downloader, preferredcodec="m4a", nopostoverwrites=True)
+
+    def run(self, info):
+        if not info.get("__real_download") and info["ext"] == "m4a":
+            return [], info
+        remove, result = super().run(info)
+        return (remove if info.get("__real_download") else []), result
 
 
 def detect_js_runtimes(setting: str | None) -> dict[str, dict[str, str | None]]:
@@ -64,6 +78,9 @@ def parse_cookies_from_browser(spec: str) -> tuple[str, str | None, str | None, 
 
 def build_format_options(media: MediaConfig) -> tuple[str, list[str]]:
     """Return `(format_selector, format_sort)` for yt-dlp."""
+    if media.write_audio and not media.write_video:
+        return "bestaudio/best", []
+
     height_filter = f"[height<={media.max_height}]" if media.max_height else ""
 
     codec_prefix_map = {
@@ -331,9 +348,6 @@ def build_download_opts(
     if media.write_video and media.embed_thumbnail and media.write_thumbnail:
         postprocessors.append({"key": "EmbedThumbnail"})
 
-    if media.write_audio and not media.write_video:
-        fmt = "bestaudio"
-        postprocessors.append({"key": "FFmpegExtractAudio", "preferredcodec": "m4a", "nopostoverwrites": True})
     subtitle_langs = list(media.subtitle_langs) if media.write_subtitles else []
     if target.platform == Platform.BILIBILI and not media.write_danmaku and "all" in subtitle_langs:
         # yt-dlp's `all` also selects the Bilibili XML track. Keep that track
@@ -376,6 +390,10 @@ def build_download_opts(
         "sleep_interval": target.rate_limit.sleep_interval,
         "max_sleep_interval": target.rate_limit.max_sleep_interval,
     }
+
+    if media.write_audio and not media.write_video:
+        # Check for the final audio before fetching a combined stream.
+        opts["final_ext"] = "m4a"
 
     daterange = build_daterange(target.filters)
     if daterange is not None:
