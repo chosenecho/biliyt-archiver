@@ -76,6 +76,81 @@ def test_real_yt_dlp_archive_on_partial_failure(tmp_path: Path) -> None:
     assert store.load_failed()[0].video_id == "BV1"
 
 
+def test_partial_bilibili_retry_and_full_refresh(tmp_path):
+    from test_media import target_for
+
+    target = target_for(tmp_path, write_video=True)
+    store = StateStore(target.state_dir)
+    base = "https://www.bilibili.com/video/BVdemo"
+    feed = [{"_type": "url", "id": "BVdemo", "url": base}]
+    remote = [{"_type": "url", "url": f"{base}?p={i}"} for i in (1, 2)]
+    probes, downloads = [], []
+
+    class Multipart(_FakeYDL):
+        def extract_info(self, url, download=False):
+            assert not download
+            probes.append(url)
+            if url == target.url:
+                return super().extract_info(url)
+            assert url == base and self.opts["extract_flat"] == "in_playlist"
+            assert not self.opts["ignoreerrors"] and "playlistend" not in self.opts
+            return {"entries": iter(remote)} if remote else {"id": "BVdemo"}
+
+        def download(self, urls):
+            url, = urls
+            downloads.append(url)
+            part = url.partition("?p=")[2] or "1"
+            if part == "2" and downloads.count(url) == 1:
+                raise yt_dlp.utils.DownloadError("P2 still unavailable")
+            vid = f"BVdemo_p{part}"
+            path = target.download_dir / f"demo [{vid}].mp4"
+            assert not path.exists()
+            path.write_bytes(b"video")
+            self.opts["download_archive"].add(f"bilibili {vid}")
+            if url == base:
+                raise yt_dlp.utils.DownloadError("P2 failed")
+            return 0
+
+    engine = SyncEngine(store, ydl_factory=lambda opts: Multipart(opts, feed, set()))
+    targets = {target.id: target}
+    assert engine.sync_target(target, only={"videos"}).failed == 1
+    assert store.load_failed()[0].url == base
+    engine.retry_failed(targets, dry_run=True)
+    assert probes == [target.url]
+    remote.clear()
+    assert engine.retry_failed(targets)[0].failed == 1
+    assert store.load_failed()[0].url == base
+    assert downloads == [base]
+    remote.extend({"url": f"{base}?p={i}"} for i in (1, 2))
+    assert engine.retry_failed(targets)[0].failed == 1
+    pending, = store.load_failed()
+    assert pending.url == base + "?p=2" and pending.video_id == "BVdemo_p2"
+    probes.clear()
+    assert engine.retry_failed(targets)[0].downloaded == 1
+    assert downloads == [base, base + "?p=2", base + "?p=2"] and not store.load_failed()
+    assert not probes
+    downloads.clear()
+
+    assert engine.sync_target(target, full=True, only={"videos"}).already_archived == 1
+    remote.append({"url": base + "?p=3"})
+    remote.pop(1)
+    broken = engine.sync_target(target, full=True, only={"videos"}, dry_run=True)
+    assert broken.failed == 1 and "P2" in broken.errors[0] and not store.load_failed()
+    remote.insert(1, {"url": base + "?p=2"})
+    preview = engine.sync_target(target, full=True, only={"videos"}, dry_run=True)
+    assert preview.already_archived == 0 and preview.downloaded == 0
+    assert not downloads
+    assert engine.sync_target(target, full=True, only={"videos"}).downloaded == 1
+    assert downloads == [base + "?p=3"]
+
+    # Older failures may have the base ID even when the URL names one P.
+    probes.clear()
+    store.record_failure(target_id=target.id, platform="bilibili", url=base + "?p=4",
+                         video_id="BVdemo", error="failed")
+    assert engine.retry_failed(targets)[0].downloaded == 1
+    assert downloads[-1] == base + "?p=4" and probes == [] and not store.load_failed()
+
+
 def test_sync_and_retry_failed_flow(tmp_path: Path) -> None:
     cfg = AppConfig.model_validate(
         {
@@ -303,8 +378,8 @@ def _moved_parts(tmp_path: Path, stem: str, parts: int) -> None:
 
     class FinalYDL(_FakeYDL):
         def add_post_processor(self, pp, when):
-            assert when == "after_move"
-            self.collector = pp
+            if when == "after_move":
+                self.collector = pp
 
         def download(self, urls):
             super().download(urls)

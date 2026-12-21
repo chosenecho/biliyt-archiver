@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import io
+import re
 import shutil
+from http.cookiejar import NETSCAPE_MAGIC_RGX
 from pathlib import Path
 from typing import Any, Callable
 
@@ -201,6 +204,27 @@ def _apply_common_network_and_auth(opts: dict[str, Any], target: ResolvedTarget)
     opts["retries"] = target.rate_limit.retries
 
 
+def _probe_cookies(path: str) -> io.StringIO:
+    # yt-dlp writes back on close and may print malformed entries verbatim.
+    try:
+        cookies = Path(path).read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError):
+        raise ValueError("无法读取 Cookie 文件，请检查路径、权限和 UTF-8 编码") from None
+    if not NETSCAPE_MAGIC_RGX.match(cookies):
+        raise ValueError("Cookie 文件缺少 Netscape 格式文件头")
+    for line in cookies.split("\n"):
+        if not line.strip() or (line.startswith("#") and not line.startswith("#HttpOnly_")):
+            continue
+        fields = line.removeprefix("#HttpOnly_").split("\t")
+        if (
+            len(fields) != 7
+            or fields[0].startswith(".") != (fields[1] == "TRUE")
+            or (fields[4] and not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", fields[4]))
+        ):
+            raise ValueError("Cookie 文件格式错误，请使用 Netscape 格式")
+    return io.StringIO(cookies)
+
+
 def build_probe_opts(
     target: ResolvedTarget,
     *,
@@ -213,6 +237,7 @@ def build_probe_opts(
         "quiet": True,
         "no_warnings": True,
         "extract_flat": "in_playlist",
+        "cachedir": False,
         "skip_download": True,
         "ignoreerrors": True,
     }
@@ -227,6 +252,8 @@ def build_probe_opts(
             opts["playlistend"] = effective_limit
 
     _apply_common_network_and_auth(opts, target)
+    if cookiefile := opts.get("cookiefile"):
+        opts["cookiefile"] = _probe_cookies(cookiefile)
     return opts
 
 
@@ -255,7 +282,9 @@ def build_download_opts(
             }
         )
 
-    if media.write_subtitles and media.subtitle_format != "original":
+    # For mixed Bilibili tracks the engine registers conversion after detaching XML.
+    with_danmaku = target.platform == Platform.BILIBILI and media.write_danmaku
+    if media.write_subtitles and media.subtitle_format != "original" and not with_danmaku:
         postprocessors.append(
             {
                 "key": "FFmpegSubtitlesConvertor",
@@ -306,7 +335,11 @@ def build_download_opts(
         fmt = "bestaudio"
         postprocessors.append({"key": "FFmpegExtractAudio", "preferredcodec": "m4a", "nopostoverwrites": True})
     subtitle_langs = list(media.subtitle_langs) if media.write_subtitles else []
-    if target.platform == Platform.BILIBILI and media.write_danmaku and "danmaku" not in subtitle_langs:
+    if target.platform == Platform.BILIBILI and not media.write_danmaku and "all" in subtitle_langs:
+        # yt-dlp's `all` also selects the Bilibili XML track. Keep that track
+        # opt-in so ordinary subtitle conversion never receives danmaku XML.
+        subtitle_langs = ["(?!danmaku$).*" if lang == "all" else lang for lang in subtitle_langs]
+    if with_danmaku and (subtitle_langs or not media.write_subtitles) and "danmaku" not in subtitle_langs:
         subtitle_langs.append("danmaku")
 
     video_home_dir = (
@@ -334,7 +367,7 @@ def build_download_opts(
         "simulate": simulate,
         "writeinfojson": media.write_info_json,
         "writethumbnail": media.write_thumbnail,
-        "writesubtitles": media.write_subtitles or (target.platform == Platform.BILIBILI and media.write_danmaku),
+        "writesubtitles": media.write_subtitles or with_danmaku,
         "writeautomaticsub": media.write_auto_subtitles and media.write_subtitles,
         "subtitleslangs": subtitle_langs,
         "postprocessors": postprocessors,

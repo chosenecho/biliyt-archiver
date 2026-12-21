@@ -265,7 +265,7 @@ def sync(
     ),
     full: bool = typer.Option(False, "--full", help="全量回溯并补齐已选的缺失文件（可用 --limit 分批）"),
     refresh_comments: bool = typer.Option(False, "--refresh-comments", help="强制刷新已归档条目的精选评论"),
-    dry_run: bool = typer.Option(False, "--dry-run", help="演练模式：只列出将要下载的条目，不实际下载"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="演练模式：预览候选条目，不实际下载"),
     retry_failed: bool = typer.Option(False, "--retry-failed", help="仅重试 state/failed.jsonl 中的历史失败条目"),
 ) -> None:
     """增量同步目标用户视频与 B 站全量内容（支持 dry-run、分模块与历史失败重试）。"""
@@ -300,8 +300,16 @@ def sync(
                 f"过滤跳过 {probe_res.filtered_count} | 待下载 [green]{len(probe_res.pending)}[/green]"
             )
             if dry_run and probe_res.pending:
-                for idx, entry in enumerate(probe_res.pending[:payload["max_downloads"]], start=1):
-                    console.print(f"    [dim][dry-run {idx}][/dim] {rich_escape(entry.title)} ({entry.url}) {rich_escape(entry.reason)}")
+                candidates = probe_res.pending
+                cap = payload["max_downloads"]
+                if cap is not None and cap < len(candidates):
+                    console.print(
+                        f"    [yellow]共 {len(candidates)} 条候选，仅预览前 {cap} 条。"
+                        "限额按成功下载数计算，过滤或失败时会继续尝试后续候选。[/yellow]"
+                    )
+                for idx, entry in enumerate(candidates[:cap], start=1):
+                    label = rich_escape(f"[dry-run {idx}]")
+                    console.print(f"    [dim]{label}[/dim] {rich_escape(entry.title)} ({rich_escape(entry.url)}) {rich_escape(entry.reason)}")
         elif event == "item_start":
             item = payload["item"]
             console.print(

@@ -1,0 +1,129 @@
+"""Offline archive fixture and round-trip check. No production config or state required."""
+from __future__ import annotations
+
+import argparse
+import json
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from test_bilibili_archiver import _FakeBilibiliClient, _make_target
+
+from biliyt.bilibili.archiver import BilibiliArchiver
+from biliyt.db import ArchiveDB, rebuild_target_from_disk
+from biliyt.platform import Platform
+from biliyt.state import StateStore
+
+
+class SampleClient(_FakeBilibiliClient):
+    def get_videos_page(self, uid, *, pn=1, ps=30):
+        return {"list": {"vlist": [{"aid": 170002, "title": "独立评论"}]}}
+
+    def get_article_view(self, cv_id):
+        return {"content": self.get_article_html(cv_id), "extension": {"id": "9007199254740993"}}
+
+
+def targets(root: Path, scratch: Path):
+    root = root.resolve()
+    bili = replace(_make_target(scratch), download_dir=root / "bilibili/bili_test")
+    yt = replace(bili, id="yt_test", platform=Platform.YOUTUBE, source="https://www.youtube.com/@test",
+                 download_dir=root / "youtube/yt_test")
+    return bili, yt
+
+
+def generate(root: Path) -> None:
+    """Only write synthetic files to a fresh directory. Never merge into an archive."""
+    root.mkdir(parents=True, exist_ok=False)
+    with TemporaryDirectory() as tmp:
+        bili, yt = targets(root, Path(tmp))
+        videos = bili.download_dir / "videos"
+        videos.mkdir(parents=True)
+        yt.download_dir.mkdir(parents=True)
+        for part in (1, 2):
+            vid = f"BV17x411w7KC_p{part}"
+            info = {"id": vid, "aid": 170001, "title": f"分集样本 {part}", "view_count": 42}
+            (videos / f"分集 [{vid}].info.json").write_text(json.dumps(info), encoding="utf-8")
+        stem = "分集 [BV17x411w7KC_p1]"
+        srt = "1\n00:00:00,000 --> 00:00:01,000\n字幕检索样本\n"
+        vtt = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nMultilingual track\n"
+        (videos / f"{stem}.zh.srt").write_text(srt, encoding="utf-8")
+        (videos / f"{stem}.en.vtt").write_text(vtt, encoding="utf-8")
+        (bili.download_dir / "独立弹幕.danmaku.xml").write_text('<i><d p="1,1,25">弹幕</d></i>', encoding="utf-8")
+        # Binary payloads are sentinels for routing and byte preservation, not decoder fixtures.
+        (bili.download_dir / "独立封面.avif").write_bytes(b"synthetic-cover")
+        (bili.download_dir / "独立字幕.zh.ass").write_text(
+            "[Events]\nFormat: Start, End, Text\nDialogue: 0:00:00.00,0:00:01.00,样本\n", encoding="utf-8"
+        )
+        nested = yt.download_dir / "自定义目录"
+        nested.mkdir()
+        (nested / "仅字幕.en.srt").write_text(srt, encoding="utf-8")
+        (yt.download_dir / "仅元数据.info.json").write_text('{"id":"DemoVideo01","title":"demo"}', encoding="utf-8")
+        archiver = BilibiliArchiver(StateStore(bili.state_dir), client_factory=lambda _: SampleClient())
+        with patch("biliyt.bilibili.archiver._utc_now_iso", return_value="2026-01-02T03:04:05+00:00"):
+            results = archiver.sync_all(bili, full=True)
+        for module, stats in results.items():
+            if stats.failed or not stats.saved:
+                raise ValueError(f"Sample generation failed for {module}: {stats.errors}")
+
+
+def _inventory(root: Path) -> dict[str, Path]:
+    root = root.resolve()
+    files = {}
+    for path in root.rglob("*"):
+        if path.is_symlink() or not path.resolve().is_relative_to(root):
+            raise ValueError(f"Unsafe sample path: {path}")
+        if path.is_file():
+            files[path.relative_to(root).as_posix()] = path
+    return files
+
+
+def verify(original: Path, restored: Path) -> int:
+    """Compare the original fixture with a clean restore, then rebuild without upstream state."""
+    expected, actual = _inventory(original), _inventory(restored)
+    if "bilibili/bili_test/comments/1-170002.json" not in expected:
+        raise ValueError("Expected a generated contract sample")
+    problems = [f"missing {name}" for name in sorted(expected.keys() - actual.keys())]
+    problems += [f"unexpected {name}" for name in sorted(actual.keys() - expected.keys())]
+    problems += [f"changed {name}" for name in sorted(expected.keys() & actual.keys())
+                 if expected[name].read_bytes() != actual[name].read_bytes()]
+    if problems:
+        raise ValueError("\n".join(problems))
+
+    with TemporaryDirectory() as tmp:
+        scratch = Path(tmp)
+        with ArchiveDB(scratch / "index.db") as db:
+            errors = []
+            for target in targets(restored, scratch):
+                rebuild_target_from_disk(db, target, errors=errors)
+            if errors:
+                raise ValueError("\n".join(errors))
+            counts = db.stats()["counts"]
+            for table, count in {"profiles": 1, "videos": 3, "dynamics": 4, "articles": 1,
+                                 "comments": 28, "favorites": 1, "favorite_items": 1}.items():
+                if counts[table] != count:
+                    raise ValueError(f"{table}: expected {count} rows, got {counts[table]}")
+            for query, suffix in (("字幕检索样本", ".zh.srt"), ("Multilingual", ".en.vtt"),
+                                  ("字幕检索样本", "仅字幕.en.srt"), ("UP主亲自回复", "comments/1-170002.json"),
+                                  ("最新动态", "dynamic.json"), ("专栏正文内容", "article.json")):
+                if not any(hit.local_path.endswith(suffix) for hit in db.search(query)):
+                    raise ValueError(f"Missing search result for {suffix}")
+    return len(expected)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("generate").add_argument("original", type=Path)
+    check = commands.add_parser("verify")
+    check.add_argument("original", type=Path)
+    check.add_argument("restored", type=Path)
+    args = parser.parse_args()
+    try:
+        if args.action == "generate":
+            generate(args.original)
+            print(f"Created offline sample in {args.original}")
+        else:
+            print(f"Verified {verify(args.original, args.restored)} files and offline search.")
+    except (OSError, ValueError) as exc:
+        parser.exit(1, f"{exc}\n")

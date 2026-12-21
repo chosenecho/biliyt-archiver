@@ -8,7 +8,7 @@
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-22C55E)](LICENSE)
-[![Status: v0.1.0 Beta](https://img.shields.io/badge/status-v0.1.0%20beta-F59E0B)](https://github.com/chosenecho/biliyt-archiver/releases)
+[![Version: v0.2.0](https://img.shields.io/badge/version-v0.2.0-16803C)](https://github.com/chosenecho/biliyt-archiver/releases)
 
 ## 快速开始
 
@@ -32,7 +32,7 @@ biliyt check
 ```
 
 > [!NOTE]
-> - **离线安装包**：可从 [GitHub Releases](https://github.com/chosenecho/biliyt-archiver/releases) 下载 `.whl` 后执行 `uv tool install biliyt-*.whl`。
+> - **本地安装包**可用 `uv tool install ./biliyt-0.2.0-py3-none-any.whl` 安装。首次安装仍需下载依赖或准备好本地缓存。
 > - **源码模式**：克隆仓库后执行 `uv sync`，用 `uv run biliyt <子命令>` 运行。
 
 ### 配置与同步流程
@@ -41,7 +41,7 @@ biliyt check
 
 ```bash
 biliyt probe                  # 1) 轻量探查各目标待下载条目（不写盘）
-biliyt sync --dry-run         # 2) 演练预览将要下载的条目
+biliyt sync --dry-run         # 2) 预览候选条目
 biliyt sync                   # 3) 正式增量同步所有启用的目标
 biliyt search "关键词" -k subtitle,article   # 4) 离线全文检索
 ```
@@ -76,7 +76,7 @@ biliyt search "关键词" -k subtitle,article   # 4) 离线全文检索
 | 分批补历史视频 | `biliyt sync --only videos --full --limit 15` 全量探查，每批最多补 15 条 |
 | 归档 B 站扩展内容 | 在 `platforms.bilibili.archive` 启用对应模块。收藏夹仅保存清单。用 `biliyt sync --only comments --refresh-comments` 刷新精选评论 |
 
-默认归档目录为 `downloads/<platform>/<target_id>/`。迁移时一并备份 `state/`，重建搜索索引无法恢复同步进度和失败队列。详见[存储结构](ARCHITECTURE.md#4-数据存储)。
+默认归档目录为 `downloads/<platform>/<target_id>/`。迁移时一并备份 `state/`，重建搜索索引无法恢复同步进度和失败队列。详见[存储结构](ARCHITECTURE.md#4-数据存储)。下游导入、文件关联和字段定义见[归档数据规范](DATA_CONTRACT.md)。
 
 ### 只存字幕，之后再补视频
 
@@ -95,9 +95,11 @@ media:
 
 日常用 `biliyt sync` 增量更新。要补历史视频时，打开 `write_video`，先用 `biliyt sync --full --dry-run` 查看本地缺项，再用 `biliyt sync --full --limit 100` 分批补齐。演练列出的语言仍取决于平台是否提供。关闭某项保留已有文件，手动删除的已选文件会在全量同步时重新获取。
 
+- `probe` 和 `sync --dry-run` 会联网查询，不回写 Cookie 文件。`--dry-run --limit N` 只预览前 N 条视频候选。实际同步按成功数计，遇到过滤或失败会继续尝试后面的候选。
+- B 站视频只存了部分分 P 时，`--full` 和 `--retry-failed` 会核对分 P 数量，只补缺项。若无法确认分 P 列表，任务会报错并保留重试机会。
 - `write_video` 默认开启。`write_audio` 默认关闭，开启后另存 M4A，已有视频优先用 FFmpeg 提取音轨。两项都关闭时仍可独立保存字幕、元数据、封面或 B 站弹幕。
 - 自定义文件名建议保留 `%(id)s`。缺少 ID 和配套元数据时，程序可能无法识别已有文件。字幕获取失败后用 `biliyt sync --retry-failed` 补充。
-- B 站开启 `archive.download_images` 后可用 `--full` 补已有动态、专栏的图片。`biliyt sync --only comments` 可单独归档精选评论，无本地原文时保存到目标的 `comments/`。
+- B 站开启 `archive.download_images` 后可用 `--full` 补已有动态、专栏的图片。关闭后，重试会跳过并保留补图任务。`biliyt sync --only comments` 可单独归档精选评论，无本地原文时保存到目标的 `comments/`。
 - `biliyt search` 支持查找独立的 SRT、VTT 和各语言字幕。结果列出目标和相对文件路径。旧索引可运行 `biliyt db rebuild --reset` 补齐路径和多语言索引。
 
 ## 故障排查

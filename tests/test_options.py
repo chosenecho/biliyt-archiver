@@ -134,7 +134,8 @@ def test_build_download_opts_bilibili_and_youtube(tmp_path: Path, monkeypatch) -
     assert "proxy" not in b_opts
     pp_keys = [pp["key"] for pp in b_opts["postprocessors"]]
     assert "SponsorBlock" not in pp_keys
-    assert "FFmpegSubtitlesConvertor" in pp_keys
+    # Mixed tracks need the engine to detach XML before adding the converter.
+    assert "FFmpegSubtitlesConvertor" not in pp_keys
     assert "FFmpegThumbnailsConvertor" in pp_keys
     assert "FFmpegMetadata" in pp_keys
 
@@ -148,6 +149,26 @@ def test_build_download_opts_bilibili_and_youtube(tmp_path: Path, monkeypatch) -
     y_pp_keys = [pp["key"] for pp in y_opts["postprocessors"]]
     assert "SponsorBlock" in y_pp_keys
     assert "ModifyChapters" in y_pp_keys
+
+
+def test_subtitle_converter_remains_for_ordinary_downloads(tmp_path: Path) -> None:
+    cfg = AppConfig.model_validate({
+        "media": {
+            "write_subtitles": True,
+            "write_danmaku": False,
+            "subtitle_langs": ["zh"],
+            "subtitle_format": "vtt",
+        },
+        "targets": [{"id": "b1", "source": "946974"}],
+    })
+    target = resolve_target(cfg, cfg.targets[0], tmp_path)
+    opts = build_download_opts(target, archive_path=None)
+
+    assert {
+        "key": "FFmpegSubtitlesConvertor",
+        "format": "vtt",
+        "when": "before_dl",
+    } in opts["postprocessors"]
 
 
 def test_build_download_opts_sets_temp_dir(tmp_path: Path) -> None:

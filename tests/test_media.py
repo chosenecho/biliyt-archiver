@@ -3,6 +3,7 @@
 import json
 import shutil
 import subprocess
+from dataclasses import replace
 
 import pytest
 import yt_dlp
@@ -81,6 +82,7 @@ def local_ydl(sample_files):
     class Local(yt_dlp.YoutubeDL):
         calls = []
         probes = []
+        languages = ("zh", "en")
         feed = [{"id": "BVdemo", "url": url}]
 
         def __init__(self, opts):
@@ -101,13 +103,54 @@ def local_ydl(sample_files):
                     {"format_id": "av", "url": video.as_uri(), "ext": "mp4", "vcodec": "mpeg4", "acodec": "aac"},
                 ],
                 "subtitles": {lang: [{"ext": "srt", "data": f"1\n00:00:00,000 --> 00:00:01,000\n独立字幕{lang}\n"}]
-                              for lang in ("zh", "en")} | {
+                              for lang in self.languages} | {
                     "danmaku": [{"ext": "xml", "data": "<i><d>独立弹幕</d></i>"}],
                 },
             })
             return 0
 
     return Local
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_repair_empty_info_only_for_selected_output(tmp_path, local_ydl, grouped):
+    t = target_for(tmp_path, write_thumbnail=True)
+    root = t.download_dir
+    if grouped:
+        t = replace(t, temp_dir=tmp_path / "temp")
+        t.archive.layout = "grouped"
+        root /= "videos"
+    root.mkdir(parents=True)
+    metadata = root / "2026-01-01 - demo [BVdemo].info.json"
+    other = root / "old title [BVdemo].info.json"
+    metadata.touch()
+    other.touch()
+    state = StateStore(t.state_dir)
+    engine = SyncEngine(state, ydl_factory=local_ydl)
+    assert engine.sync_target(t, full=True).downloaded == 1
+    assert metadata.read_bytes() == b""
+    t.media.write_info_json = True
+    engine.sync_target(t, full=True, dry_run=True)
+    assert metadata.read_bytes() == b"" and len(local_ydl.calls) == 1
+    result = engine.sync_target(t, full=True)
+    assert result.downloaded == 1, result.errors
+    assert json.loads(metadata.read_text(encoding="utf-8"))["id"] == "BVdemo"
+    assert other.read_bytes() == b""
+    assert engine.sync_target(t, full=True).already_archived == 1
+    assert len(local_ydl.calls) == 2 and not state.load_failed()
+
+
+def test_unidentified_empty_info_is_preserved_and_queued(tmp_path, local_ydl):
+    t = replace(target_for(tmp_path, write_info_json=True), filename_template="%(title)s.%(ext)s")
+    t.download_dir.mkdir(parents=True)
+    metadata = t.download_dir / "demo.info.json"
+    metadata.touch()
+    state = StateStore(t.state_dir)
+    engine = SyncEngine(state, ydl_factory=local_ydl)
+    assert engine.sync_target(t, full=True).failed == 1
+    failure, = state.load_failed()
+    assert "无法确认空元数据文件归属" in failure.error
+    assert metadata.read_bytes() == b""
 
 
 def test_local_yt_dlp(tmp_path, local_ydl):
@@ -187,6 +230,94 @@ def test_selected_files(tmp_path, local_ydl, options, expected):
         assert len(local_ydl.calls) == 1
     else:
         assert not state.read_archive_video_ids(target.id)
+
+
+@pytest.mark.parametrize("fmt", ["srt", "vtt", "ass", "original"])
+def test_subtitles_with_danmaku(tmp_path, local_ydl, fmt):
+    t = target_for(tmp_path, write_subtitles=True, write_danmaku=True, subtitle_langs=["zh"], subtitle_format=fmt)
+    t = replace(t, temp_dir=tmp_path / "temp")
+    state = StateStore(t.state_dir)
+    engine = SyncEngine(state, ydl_factory=local_ydl)
+    result = engine.sync_target(t)
+    assert result.downloaded == 1 and not result.failed, result.errors
+    assert not state.load_failed() and state.read_archive_video_ids(t.id) == {"BVdemo"}
+    ext = "srt" if fmt == "original" else fmt
+    stem = "2026-01-01 - demo [BVdemo]"
+    sub = t.download_dir / f"{stem}.zh.{ext}"
+    xml = t.download_dir / f"{stem}.danmaku.xml"
+    assert set(t.download_dir.iterdir()) == {sub, xml}
+    assert xml.read_bytes() == "<i><d>独立弹幕</d></i>".encode()
+    assert "独立字幕zh" in sub.read_text(encoding="utf-8")
+    if ext in {"srt", "vtt"}:
+        with ArchiveDB(t.state_dir / "biliyt.db") as db:
+            assert [h.local_path for h in db.search("独立字幕")] == [sub.name]
+    assert engine.sync_target(t).already_archived == engine.sync_target(t, full=True).already_archived == 1
+    assert len(local_ydl.calls) == 1
+
+
+def test_embedding_skips_danmaku_and_keeps_default_subtitle(tmp_path, local_ydl):
+    t = target_for(tmp_path, write_video=True, write_subtitles=True, subtitle_langs=[],
+                   embed_subtitles=True, write_danmaku=True)
+    engine = SyncEngine(StateStore(t.state_dir), ydl_factory=local_ydl)
+    result = engine.sync_target(t)
+    assert result.downloaded == 1 and not result.failed, result.errors
+    video, = t.download_dir.glob("*.mp4")
+    assert streams(video) == {"video", "audio", "subtitle"}
+    assert video.with_suffix(".danmaku.xml").is_file()
+
+
+def test_all_subtitles_respects_danmaku_switch(tmp_path, local_ydl):
+    t = target_for(tmp_path, write_subtitles=True, subtitle_langs=["all"], write_danmaku=False)
+    result = SyncEngine(StateStore(t.state_dir), ydl_factory=local_ydl).sync_target(t)
+    assert result.downloaded == 1 and not result.failed, result.errors
+    assert sorted(p.name.split("]")[-1] for p in t.download_dir.iterdir()) == [".en.srt", ".zh.srt"]
+
+
+@pytest.mark.parametrize("selection", [{"subtitle_langs": ["zh-Hans"]}, {}], ids=["single", "default"])
+def test_retry_existing_danmaku_and_subtitle_restores_progress(tmp_path, local_ydl, selection):
+    t = target_for(tmp_path, write_subtitles=True, write_danmaku=True, **selection)
+    local_ydl.languages = ("zh-Hans",)
+    t.download_dir.mkdir(parents=True)
+    xml = t.download_dir / "demo [BVdemo].danmaku.xml"
+    xml.write_bytes(b"<i/>")
+    sub = t.download_dir / "demo [BVdemo].zh-Hans.srt"
+    sub.write_text("1\n00:00:00,000 --> 00:00:01,000\n已有字幕\n", encoding="utf-8")
+    stamps = [p.stat().st_mtime_ns for p in (xml, sub)]
+    state = StateStore(t.state_dir)
+    state.record_failure(target_id=t.id, platform="bilibili", url=local_ydl.feed[0]["url"],
+                         video_id="BVdemo", error="ERROR: Preprocessing: Invalid data found")
+    engine = SyncEngine(state, ydl_factory=local_ydl)
+    summary, = engine.retry_failed({t.id: t})
+    assert not summary.failed and not summary.downloaded and not state.load_failed()
+    assert state.read_archive_video_ids(t.id) == {"BVdemo"}
+    with ArchiveDB(t.state_dir / "biliyt.db") as db:
+        assert [h.local_path for h in db.search("已有字幕")] == [sub.name]
+    if selection:
+        assert not local_ydl.calls
+    else:
+        attempt, = local_ydl.calls
+        assert attempt["subtitleslangs"] == [lang for lang in t.media.subtitle_langs if lang != "zh-Hans"]
+    calls = len(local_ydl.calls)
+    assert engine.sync_target(t).already_archived == 1 and len(local_ydl.calls) == calls
+    assert set(t.download_dir.iterdir()) == {xml, sub}
+    assert [p.stat().st_mtime_ns for p in (xml, sub)] == stamps
+
+
+def test_retry_mixed_tracks_keeps_failure_if_indexing_fails(tmp_path, local_ydl, monkeypatch):
+    t = target_for(tmp_path, write_subtitles=True, write_danmaku=True)
+    local_ydl.languages = ("zh-Hans",)
+    t.download_dir.mkdir(parents=True)
+    (t.download_dir / "demo [BVdemo].danmaku.xml").write_bytes(b"<i/>")
+    (t.download_dir / "demo [BVdemo].zh-Hans.srt").write_bytes(b"existing")
+    state = StateStore(t.state_dir)
+    state.record_failure(target_id=t.id, platform="bilibili", url=local_ydl.feed[0]["url"],
+                         video_id="BVdemo", error="Invalid data found")
+    monkeypatch.setattr("biliyt.db.index_subtitle_file", lambda *args: False)
+    summary, = SyncEngine(state, ydl_factory=local_ydl).retry_failed({t.id: t})
+    assert summary.failed == 1 and not state.read_archive_video_ids(t.id)
+    failure, = state.load_failed()
+    assert failure.video_id == "BVdemo" and failure.attempts == 2
+    assert "无法恢复字幕索引" in failure.error
 
 
 def test_cli_dry_run_then_sync_independent_targets(tmp_path, local_ydl, monkeypatch):

@@ -11,14 +11,16 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal
+from urllib.parse import parse_qs, urlsplit
 
 import yt_dlp
 from yt_dlp.postprocessor.common import PostProcessor
+from yt_dlp.postprocessor.ffmpeg import FFmpegSubtitlesConvertorPP
 
 from .bilibili.archiver import BilibiliArchiver, ExtendedProbeSummary
 from .config import ResolvedTarget
 from .options import build_daterange, build_download_opts, build_probe_opts, evaluate_video_filters
-from .outputs import SUBS, VIDEO, Files, LocalFiles, requested
+from .outputs import SUBS, VIDEO, Files, LocalFiles, RepairEmptyInfoPP, requested
 from .platform import Platform
 from .state import RunReport, StateStore, TargetRunSummary
 
@@ -37,6 +39,7 @@ class ProbeEntry:
 @dataclass
 class _PlannedEntry(ProbeEntry):
     parts: list[tuple[str, str, Files]] = field(default_factory=list)
+    plan_error: str = ""
 
 
 @dataclass
@@ -131,6 +134,38 @@ def _without_subtitles(opts: dict[str, Any]) -> dict[str, Any]:
     return fallback
 
 
+class _BiliSubtitleSelectionPP(PostProcessor):
+    """Keep the danmaku switch independent of yt-dlp's default and wildcard languages."""
+
+    def __init__(self, write_danmaku: bool):
+        super().__init__()
+        self.write_danmaku = write_danmaku
+
+    def run(self, info):
+        tracks = info.get("subtitles") or {}
+        if not tracks.get("danmaku"):
+            return [], info
+        selected = dict(info.get("requested_subtitles") or {})
+        if not self.get_param("subtitleslangs") and "danmaku" in selected:
+            # Without a language list yt-dlp can choose XML as the default subtitle.
+            normal = {k: v for k, v in tracks.items() if k != "danmaku"}
+            selected = self._downloader.process_subtitles(info["id"], normal, info.get("automatic_captions")) or {}
+        if self.write_danmaku:
+            selected["danmaku"] = tracks["danmaku"][-1]
+        else:
+            selected.pop("danmaku", None)
+        info["requested_subtitles"] = selected
+        return [], info
+
+
+class _DetachDanmakuPP(PostProcessor):
+    def run(self, info):
+        # XML was written and queued for the final move. Only text goes to FFmpeg.
+        if tracks := info.get("requested_subtitles"):
+            tracks.pop("danmaku", None)
+        return [], info
+
+
 class _CollectInfoJsonPP(PostProcessor):
     """Collect final `.info.json` paths after yt-dlp moves files."""
 
@@ -192,7 +227,6 @@ class SyncEngine:
         local: LocalFiles | None = None,
     ) -> ProbeResult:
         logger = _CaptureLogger()
-        opts = build_probe_opts(target, limit_override=limit_override, full=full, logger=logger)
         result = ProbeResult(target=target)
         archived_ids = self.state.read_archive_video_ids(target.id)
         part_counts: dict[str, int] | None = None
@@ -217,6 +251,7 @@ class SyncEngine:
         entry_type = _PlannedEntry if local is not None else ProbeEntry
 
         try:
+            opts = build_probe_opts(target, limit_override=limit_override, full=full, logger=logger)
             with self._ydl_factory(opts) as ydl:
                 info = ydl.extract_info(target.url, download=False)
                 if not info:
@@ -264,9 +299,41 @@ class SyncEngine:
 
         return result
 
+    def _multipart_total(self, target: ResolvedTarget, url: str) -> int:
+        # A creator feed usually has only the BV id. The largest saved P is
+        # merely a lower bound, even if every preceding part is present.
+        logger = _CaptureLogger()
+        opts = build_probe_opts(target, full=True, logger=logger)
+        opts["ignoreerrors"] = False
+        with self._ydl_factory(opts) as ydl:
+            info = ydl.extract_info(url, download=False) or {}
+            entries = list(info.get("entries") or [])
+        # yt-dlp may fall back to a single video if pagelist fails.
+        if (logger.errors or len(entries) < 2 or (_expected_part_count(info) or len(entries)) != len(entries)):
+            raise ValueError("; ".join(logger.errors) or "分 P 列表缺失或不完整")
+        for number, entry in enumerate(entries, 1):
+            if not isinstance(entry, dict):
+                raise ValueError(f"无效的分 P 条目 P{number}")
+            query = parse_qs(urlsplit(entry.get("url") or "").query)
+            if query.get("p") != [str(number)] and not str(entry.get("id")).endswith(f"_p{number}"):
+                raise ValueError(f"分 P 列表缺失 P{number}")
+        return len(entries)
+
     def _plan_files(self, target: ResolvedTarget, item: _PlannedEntry, local: LocalFiles, total: int | None = None) -> None:
         if not item.video_id or item.status == "filtered":
             return
+        if target.platform == Platform.BILIBILI:
+            page = parse_qs(urlsplit(item.url).query).get("p", [""])[-1]
+            if page.isdecimal():
+                if not item.video_id.endswith(f"_p{page}"):
+                    item.video_id += f"_p{page}"
+                total = None
+            if total is None and item.video_id in local.parts:
+                try:
+                    total = self._multipart_total(target, item.url)
+                except Exception as exc:
+                    item.plan_error = item.reason = f"{item.video_id} 无法核对分 P: {exc}"
+                    return
         descriptions = []
         for key, number in local.candidates(item.video_id, total):
             files = local.files.get(key, Files())
@@ -279,6 +346,12 @@ class SyncEngine:
         item.reason = " / ".join(descriptions) or "已齐全"
 
     def _sync_item(self, target: ResolvedTarget, item: ProbeEntry) -> tuple[str, str]:
+        if isinstance(item, _PlannedEntry) and item.plan_error:
+            self.state.record_failure(
+                target_id=target.id, platform=target.platform.value, url=item.url,
+                video_id=item.video_id, title=item.title, error=item.plan_error,
+            )
+            return "failed", item.plan_error
         if not isinstance(item, _PlannedEntry) or not item.parts:
             return self._download_single(target, item.url, video_id=item.video_id, title=item.title)
         saved = False
@@ -290,7 +363,13 @@ class SyncEngine:
             )
             if outcome == "failed":
                 errors.append(detail)
+            elif url != item.url:
+                self.state.remove_failure(target.id, url, item_type="video")
             saved |= outcome == "downloaded"
+        if errors and item.parts[0][1] != item.url:
+            # Each failed part now has its own retry URL. Retaining the base
+            # URL as well would retry the same parts twice on the next run.
+            self.state.remove_failure(target.id, item.url, item_type="video")
         if errors:
             return "failed", " / ".join(errors)
         return ("downloaded", "ok") if saved else ("filtered", "无可获取的缺失内容")
@@ -320,6 +399,14 @@ class SyncEngine:
         def download(options: dict[str, Any]) -> None:
             with self._ydl_factory(options) as ydl:
                 if hasattr(ydl, "add_post_processor"):
+                    if target.platform == Platform.BILIBILI and media.write_subtitles and options.get("writesubtitles"):
+                        ydl.add_post_processor(_BiliSubtitleSelectionPP(media.write_danmaku), when="video")
+                        if media.write_danmaku:
+                            ydl.add_post_processor(_DetachDanmakuPP(), when="before_dl")
+                            if media.subtitle_format != "original":
+                                ydl.add_post_processor(FFmpegSubtitlesConvertorPP(ydl, media.subtitle_format), when="before_dl")
+                    if existing is not None and media.write_info_json and video_id and hasattr(ydl, "prepare_filename"):
+                        ydl.add_post_processor(RepairEmptyInfoPP(target, video_id), when="video")
                     ydl.add_post_processor(_CollectInfoJsonPP(info_files.append), when="after_move")
                 ydl.download([url])
 
@@ -421,7 +508,6 @@ class SyncEngine:
                 self._emit("item_warning", target_id=target.id, url=url, message=f"文件已保存，索引更新失败: {exc}")
             if subtitle_failure:
                 return failed(subtitle_failure)
-            self.state.remove_failure(target.id, url, item_type="video")
             return "downloaded", "ok"
 
         # If yt-dlp exited cleanly without downloading or archiving, it was either
@@ -431,7 +517,6 @@ class SyncEngine:
         if logger.errors:
             return failed("; ".join(logger.errors))
 
-        self.state.remove_failure(target.id, url, item_type="video")
         return "filtered", "平台未提供所选内容或被过滤" if sidecars_only else "被过滤条件或日期区间跳过"
 
     def _index_downloaded_video(
@@ -520,6 +605,11 @@ class SyncEngine:
                 v_downloaded = 0
                 v_failed = 0
                 candidates = probe.pending
+                if dry_run:
+                    for item in candidates:
+                        if isinstance(item, _PlannedEntry) and item.plan_error:
+                            v_failed += 1
+                            summary.errors.append(item.plan_error)
 
                 if full:
                     max_dl = limit_override
@@ -560,6 +650,8 @@ class SyncEngine:
                             )
                             try:
                                 outcome, detail = self._sync_item(target, item)
+                                if outcome != "failed":
+                                    self.state.remove_failure(target.id, item.url, item_type="video")
                             except BaseException:
                                 with queue_lock:
                                     in_flight -= 1
@@ -634,6 +726,29 @@ class SyncEngine:
 
         return summary
 
+    def _recover_mixed_tracks(self, target: ResolvedTarget, video_id: str | None, local: LocalFiles) -> None:
+        """Older versions could leave both tracks on disk before recording progress."""
+        if not (video_id and target.platform == Platform.BILIBILI
+                and target.media.write_danmaku and target.media.write_subtitles):
+            return
+        from .db import ArchiveDB, index_subtitle_file, index_video_info_file
+
+        for key, _ in local.candidates(video_id, None):
+            files = local.files.get(key)
+            if not files or "danmaku" not in files.subtitles or len(files.subtitles) < 2:
+                continue
+            # A filtered video or other missing output must not be marked complete.
+            missing = files.missing(target.media)
+            if missing.write_video or missing.write_audio or missing.write_info_json or missing.write_thumbnail:
+                continue
+            with self._db_lock, ArchiveDB(self.state.state_dir / "biliyt.db") as db:
+                if files.info:
+                    index_video_info_file(db, target, files.info)
+                for path in files.subtitles.values():
+                    if path.suffix.lower() in {".srt", ".vtt"} and not index_subtitle_file(db, target, path):
+                        raise OSError(f"无法恢复字幕索引: {path.name}")
+            self.state.append_archive_entries(target.id, [f"bilibili {key}"])
+
     def retry_failed(
         self,
         targets_by_id: dict[str, ResolvedTarget],
@@ -680,11 +795,21 @@ class SyncEngine:
                     item = _PlannedEntry(rec.url, rec.video_id, rec.title or "", "pending")
                     self._plan_files(target, item, local)
                     if item.status == "archived":
-                        self.state.remove_failure(tid, rec.url, item_type="video")
                         outcome, detail = "filtered", "已齐全或未选择"
                     else:
                         outcome, detail = self._sync_item(target, item)
-                        if outcome != "failed":
+                    # Other requested languages may be unavailable even when both
+                    # original tracks are on disk. Restore them after a clean retry.
+                    if outcome != "failed":
+                        try:
+                            self._recover_mixed_tracks(target, item.video_id, local)
+                        except Exception as exc:
+                            outcome, detail = "failed", f"已有文件恢复失败: {exc}"
+                            self.state.record_failure(
+                                target_id=tid, platform=target.platform.value, url=rec.url,
+                                video_id=rec.video_id, title=rec.title, error=detail,
+                            )
+                        else:
                             self.state.remove_failure(tid, rec.url, item_type="video")
                 else:
                     outcome, detail = self.bili_archiver.retry_failed_item(target, rec)

@@ -18,6 +18,7 @@ from biliyt.config import (
     resolve_target,
 )
 from biliyt.db import ArchiveDB
+from biliyt.downloader import SyncEngine
 from biliyt.platform import Platform
 from biliyt.state import FailedRecord, StateStore
 
@@ -589,7 +590,8 @@ def test_profile_sync_normalizes_relative_bfs_top_photo(tmp_path: Path, banner_s
     assert row == (profile["avatar_relpath"], profile["banner_relpath"])
 
 
-def test_full_images_preserve_body_and_retry(tmp_path: Path) -> None:
+@pytest.mark.parametrize("failed_module", ["articles", "dynamics"])
+def test_full_images_preserve_body_and_retry(tmp_path: Path, failed_module: str) -> None:
     target = _make_target(tmp_path)
     target.archive.download_images = False
     state = StateStore(target.state_dir)
@@ -598,7 +600,8 @@ def test_full_images_preserve_body_and_retry(tmp_path: Path) -> None:
     class Client(_FakeBilibiliClient):
         def download_binary(self, url, **kwargs):
             calls.append(url)
-            if len(calls) == 1:
+            module = "articles" if "/art/" in url else "dynamics"
+            if module == failed_module and calls.count(url) == 1:
                 raise OSError("timeout")
             return b"image", "image/png"
 
@@ -616,8 +619,20 @@ def test_full_images_preserve_body_and_retry(tmp_path: Path) -> None:
     assert not calls
     assert not list(target.download_dir.rglob("images"))
     result = archiver.sync_all(target, only=modules, full=True)
-    assert result["articles"].failed == result["dynamics"].saved == 1
-    assert archiver.retry_failed_item(target, state.load_failed()[0])[0] == "downloaded"
+    assert result[failed_module].failed == 1
+    assert sum(s.saved for s in result.values()) == 1
+    failure, = state.load_failed()
+    assert failure.item_type == failed_module.removesuffix("s")
+    engine = SyncEngine(state, bili_archiver=archiver)
+    target.archive.download_images = False
+    skipped, = engine.retry_failed({target.id: target})
+    assert skipped.filtered_out == 1 and skipped.downloaded == 0
+    assert state.load_failed() == [failure] and len(calls) == 2
+    target.archive.download_images = True
+    retried, = engine.retry_failed({target.id: target})
+    assert retried.downloaded == 1 and retried.failed == 0
+    assert not state.load_failed()
+    assert engine.retry_failed({target.id: target}) == []
     assert len(calls) == 3
     for md, original in originals.items():
         assert md.with_suffix(".json").read_bytes() == original

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 import re
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from yt_dlp.postprocessor.common import PostProcessor
 
 from .config import MediaConfig, ResolvedTarget
 from .platform import Platform
@@ -34,7 +37,7 @@ class Files:
     audio: bool = False
     info: Path | None = None
     thumbnail: bool = False
-    subtitles: set[str] = field(default_factory=set)
+    subtitles: dict[str, Path] = field(default_factory=dict)
 
     def missing(self, media: MediaConfig) -> MediaConfig:
         langs = [lang for lang in media.subtitle_langs if lang not in self.subtitles]
@@ -45,7 +48,7 @@ class Files:
             "write_thumbnail": media.write_thumbnail and not self.thumbnail,
             "write_danmaku": media.write_danmaku and "danmaku" not in self.subtitles,
             "write_subtitles": media.write_subtitles and (
-                bool(langs) if media.subtitle_langs else not (self.subtitles - {"danmaku"})
+                bool(langs) if media.subtitle_langs else not (self.subtitles.keys() - {"danmaku"})
             ),
             "subtitle_langs": langs,
         })
@@ -54,7 +57,11 @@ class Files:
 def _split(path: Path) -> tuple[str, str]:
     if path.name.endswith(".info.json"):
         return path.name[:-10], ".info.json"
-    if path.suffix.lower() in SUBS or path.name.endswith(".danmaku.xml"):
+    if path.name.endswith(".danmaku.xml"):
+        return path.name.removesuffix(".danmaku.xml"), "sub:danmaku"
+    if path.suffix.lower() in SUBS:
+        if path.with_suffix(".info.json").is_file():
+            return path.stem, "sub:"
         stem, sep, lang = path.stem.rpartition(".")
         if sep:
             return stem, "sub:" + lang
@@ -74,6 +81,45 @@ def _id_pattern(template: str) -> re.Pattern | None:
         for i, chunk in enumerate(chunks)
     )
     return re.compile(pattern)
+
+
+def _filename_id(stem: str, pattern: re.Pattern | None) -> str | None:
+    if pattern and (match := pattern.fullmatch(stem)):
+        return match[1]
+    if match := re.search(r"\[([a-zA-Z0-9_-]+)\]$", stem):
+        return match[1]
+    return None
+
+
+class RepairEmptyInfoPP(PostProcessor):
+    """Run after filtering, before yt-dlp skips existing metadata."""
+
+    def __init__(self, target: ResolvedTarget, video_id: str):
+        super().__init__()
+        self.target = target
+        self.video_id = video_id
+
+    def run(self, info):
+        name = self._downloader.prepare_filename(info, "infojson")
+        if not name or self.get_param("simulate") or not self.get_param("writeinfojson"):
+            return [], info
+        path = Path(name)
+        try:
+            status = path.lstat()
+        except FileNotFoundError:
+            return [], info
+        if not stat.S_ISREG(status.st_mode):
+            raise RuntimeError(f"元数据路径不是普通文件，未修改: {path}")
+        if not status.st_size:
+            stem, kind = _split(path)
+            if (kind != ".info.json" or info.get("id") != self.video_id
+                    or _filename_id(stem, _id_pattern(self.target.filename_template)) != self.video_id
+                    or not path.resolve().is_relative_to(self.target.download_dir.resolve())):
+                raise RuntimeError(f"无法确认空元数据文件归属，未修改: {path}")
+            if path.lstat() != status:
+                raise RuntimeError(f"元数据文件已变化，未修改: {path}")
+            path.unlink()
+        return [], info
 
 
 class LocalFiles:
@@ -100,10 +146,8 @@ class LocalFiles:
                         item_id = data.get("id")
                 except (OSError, ValueError):
                     pass
-            if not item_id and pattern and (match := pattern.fullmatch(stem)):
-                item_id = match[1]
-            if not item_id and (match := re.search(r"\[([a-zA-Z0-9_-]+)\]$", stem)):
-                item_id = match[1]
+            if not item_id:
+                item_id = _filename_id(stem, pattern)
             if not item_id:
                 if any(k in VIDEO | AUDIO or k.startswith("sub:") for k in paths):
                     self.unmatched += 1
@@ -118,7 +162,7 @@ class LocalFiles:
                 elif kind in IMAGES:
                     files.thumbnail = True
                 elif kind.startswith("sub:"):
-                    files.subtitles.add(kind[4:])
+                    files.subtitles[kind[4:]] = path
         if target.platform == Platform.BILIBILI:
             for key in archived.union(self.files):
                 if match := re.fullmatch(r"(.+)_p(\d+)", key):

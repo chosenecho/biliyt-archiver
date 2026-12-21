@@ -89,7 +89,7 @@ R/
 | 相对 `V` 的文件 | 生成条件与含义 |
 |---|---|
 | `<S>.mp4`、`.mkv`、`.webm` 等 | `write_video`。`container` 控制合并偏好，单流或无需合并时实际容器由来源决定。补缺扫描也识别 `.flv .mov .avi`。 |
-| `<S>.m4a` | `write_audio`。单选音频时 yt-dlp 提取，音视频同选或利用已有视频时用 FFmpeg 抽取首条音轨，优先复制，必要时转 AAC。扫描还识别 `.mp3 .opus .ogg .wav .flac .aac`。 |
+| `<S>.m4a` | `write_audio`。单选音频时 yt-dlp 提取，音视频同选或利用已有视频时用 FFmpeg 抽取首条音轨，优先复制，必要时转 AAC。扫描还识别 `.mp3 .opus .ogg .mka .wav .flac .aac`。 |
 | `<S>.info.json` | `write_info_json`。yt-dlp 输出的元数据对象。可能单独存在。 |
 | `<S>.jpg`、`.png`、`.webp` 等 | `write_thumbnail`。`convert_thumbnail` 可为 `jpg/png/webp/none`，保留原格式时还可能见到 `.jpeg .avif` 等。 |
 | `<S>.<lang>.<ext>` | `write_subtitles`。同作品可有多语言。`write_auto_subtitles` 在字幕开关启用时允许自动字幕。 |
@@ -97,6 +97,8 @@ R/
 | `<S>.comments.json`、`<S>.comments.md` | B 站扩展评论模块写入，详见第 8 节。也可能只在 `R/comments/` 找到。 |
 
 视频可配置嵌入元数据、章节、字幕和封面。YouTube 还可按 SponsorBlock 分类剪辑。内嵌轨道、外置文件和原始平台轨道是三种不同信息。以成品实际流、时长和时间轴为准，必要时用 ffprobe 检查。后处理可能改变外置附件的保留情况。
+
+B 站普通字幕和弹幕可以同时选择。弹幕始终作为 XML 原件单独保存，不参与普通字幕的 SRT、VTT 或 ASS 转换，也不参与视频内嵌。`subtitle_langs: all` 在未开启 `write_danmaku` 时排除 `danmaku` 轨，避免把弹幕 XML 当作普通字幕处理。
 
 ### 文件匹配
 
@@ -172,6 +174,8 @@ R/
 | `track`、`album`、`artist`、`artists`、`release_year` | str、str、str、str[]、int | 音乐类内容的曲名、专辑、艺人及发行年份。 |
 | `heatmap[]` | obj | 可选的观看热度区间，`start_time`、`end_time` 为秒，`value` 为热度数值。 |
 | `live_chat` 等特殊字幕键 | obj[] | 可能出现在 `subtitles` 映射中。是否有独立文件取决于请求的轨道和下载结果。 |
+| `aspect_ratio`、`available_at`、`has_drm`、`media_type`、`playable_in_embed` | num、int、bool、str、bool | yt-dlp 可能写出的播放比例、可用时间、DRM、媒体类型和嵌入播放标志。 |
+| `downloader_options`、`_format_sort_fields` | obj、str[] | yt-dlp 可能写出的下载器选项及格式排序信息。它们属于上游开放字段，缺失时不能补默认值。 |
 
 YouTube 示例保留了频道和语言轨道。示例中存在候选英文字幕，需另查本地文件才能确认归档结果。
 
@@ -423,9 +427,9 @@ yt-dlp 默认清理部分内部字段。不要依赖 `filepath`、`requested_for
 |---|---|---|
 | `oid` | str | 评论区对象 ID。来源可能是数字，保存时转字符串。 |
 | `type` | int | 平台评论区类型。内部与重试记录中也称 `rtype`。 |
-| `carrier_kind` | str | `video`、`article` 或 `dynamic`。 |
-| `carrier_title`、`source_url` | str | 所属内容标题和来源页面。动态的标题可能由动态 ID 生成。 |
-| `up_uid` | int | 当前归档目标的 B 站 UID，用于判断 UP 主身份。 |
+| `carrier_kind` | str? | `video`、`article` 或 `dynamic`。新版必写，历史评论包可缺省。 |
+| `carrier_title`、`source_url` | str? | 所属内容标题和来源页面。动态的标题可能由动态 ID 生成。新版必写，历史评论包可缺省。 |
+| `up_uid` | int? | 当前归档目标的 B 站 UID，用于判断 UP 主身份。新版写入。历史评论包可能缺少该字段，导入时从目标配置或相邻载体推断。 |
 | `fetched_at` | str | 本次抓取 UTC 时间。 |
 | `total_count` | int? | 平台游标 `all_count`，不可用时为 null。包含范围由平台决定。 |
 | `strategy` | obj | 本次筛选参数，字段见下四行。 |
@@ -436,6 +440,8 @@ yt-dlp 默认清理部分内部字段。不要依赖 `filepath`、`requested_for
 | `pinned` | obj[] | 从首页 `top.upper` 和 `top_replies` 提取，按评论 ID 去重。 |
 | `top` | obj[] | 热门根评论，排除已经收录的置顶 ID。受抓取页数和 `top_n` 限制。 |
 | `up_replied` | obj[] | 从 `top` 选出的 UP 主相关根评论，**同一条也保留在 `top`**。 |
+
+历史版本的评论包可能缺少 `carrier_kind`、`carrier_title`、`source_url`、`up_uid`。下游必须按可选字段读取。对于位于动态、专栏或视频旁的评论包，载体类型、标题和来源地址可由相邻原始 JSON 推断。无法推断时保留空值，不应拒绝整个评论包。
 
 ```json
 {
@@ -509,8 +515,11 @@ yt-dlp 默认清理部分内部字段。不要依赖 `filepath`、`requested_for
 |---|---|
 | 增量同步 | 视频主要按 ID 和分 P 进度判断。已归档只说明处理过，不能据此假设所有附件都存在。 |
 | 全量补缺 `sync --full` | 对仍能发现的候选，按当前选择检查非空本地文件及字幕语言。模板无法匹配时可能重复获取。既有视频可直接提取音频。全量扫描不保证逐文件校验或恢复上游已不可见的作品。 |
+| B 站分 P | 已存的最大 P 号不能代表分 P 总数。全量补缺和整稿重试时，若本地已有分 P 记录但投稿列表未给出总数，会再查询远端分 P 列表。无法核对时报告失败。 |
+| 空元数据 | 全量补缺或重试时，只有选中元数据、文件位于目标目录内，且能从文件名和平台结果确认作品 ID 时，才会重写零字节的普通 `.info.json` 文件。非空文件不按此规则替换。 |
 | 未提供所选字幕 | 可能没有新文件、没有失败记录。缺文件还可能由未选择、权限、限流或后处理导致，不能单凭缺席判断原因。 |
 | 字幕失败但视频成功 | 允许已存视频和失败队列记录同时存在。重试依当前配置和本地缺项重新计划。先入库成功文件，后续再接收字幕。 |
+| B 站旧任务已保存字幕和弹幕 | 同时选中两者、其他所选文件齐全时，重试会恢复归档进度和已有 SRT、VTT 的索引。平台没有提供其余候选语言时也可恢复。已有原件不变，恢复失败可再次重试。 |
 | 主页 | 每次成功抓取可重写当前 JSON、合集数组和 Markdown。目录没有按日期保留全部历史快照。 |
 | 动态、专栏 | 按 ID 跳过已归档内容。全量补图需要现存 JSON 和相应 Markdown，可新增图片并改写 Markdown 图片链接，原始 JSON 可以不变。不要只观察 JSON 的修改时间。 |
 | 收藏夹 | 增量依据条目数、修改或创建时间、标题摘要及文件存在情况跳过。全量可重新获取列表。同名文件内容可变。 |
@@ -561,6 +570,9 @@ UTF-8 文本，每行一个记录。视频文件通常是 `<extractor> <id>`。�
 | `comment` | `carrier_kind` 为 `videos/articles/dynamics` 等原始类别，`oid` 为字符串，`rtype` 为整数，`title`、`json_path`、`md_path`、`archive_key` 均为字符串。路径通常相对 `R`，历史数据可能为绝对路径。与成品的单数 `carrier_kind` 和 `type` 区分。 |
 
 队列按 `(target_id, item_type, url)` 合并，重复失败更新字段、合并 `extra` 并递增次数。成功处理的记录可被移除。模块级接口错误、主页和收藏夹等失败不一定进入队列，故队列长度与报告失败数可不同。
+
+- B 站整稿重试拆分后，仍失败的分 P 各自使用带 `?p=N` 的 URL，取代整稿记录。指定分 P 的重试只处理该 P。
+- 带 `extra.image_source` 的动态或专栏补图任务在补齐或确认图片已齐全后移除。关闭 `archive.download_images` 时跳过并保留该任务。
 
 ### 10.3 运行报告
 

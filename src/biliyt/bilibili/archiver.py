@@ -1353,11 +1353,13 @@ class BilibiliArchiver:
 
                 image_source = (record.extra or {}).get("image_source")
                 if image_source and record.item_type in {"article", "dynamic"}:
+                    if not target.archive.download_images:
+                        return "filtered", "图片下载已关闭，保留补图任务"
                     source = (target.download_dir / image_source).resolve()
                     source.relative_to(target.download_dir.resolve())
-                    if target.archive.download_images:
-                        self._fill_images(target, client, source, record.url, False)
-                    return "downloaded", ""
+                    updated = self._fill_images(target, client, source, record.url, False)
+                    self.state.remove_failure(target.id, record.url, item_type=record.item_type)
+                    return ("downloaded", "") if updated else ("filtered", "图片已齐全")
 
                 if record.item_type == "article":
                     extra = record.extra or {}

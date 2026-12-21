@@ -9,7 +9,24 @@ from test_downloader import _FakeYDL
 from test_media import target_for
 
 from biliyt.downloader import SyncEngine
+from biliyt.outputs import LocalFiles
 from biliyt.state import StateStore
+
+
+def test_subtitle_prefers_exact_metadata_stem(tmp_path):
+    target = target_for(tmp_path, write_subtitles=True, subtitle_langs=["en", "zh-Hans"])
+    root = target.download_dir
+    root.mkdir(parents=True)
+    (root / "A.info.json").write_text('{"id":"BV1"}')
+    (root / "A.en.info.json").write_text('{"id":"BV2"}')
+    for name in ("A.en.srt", "A.zh-Hans.vtt", "A.danmaku.xml"):
+        (root / name).write_bytes(b"saved")
+    files = LocalFiles(target, set()).files
+    assert files["BV1"].subtitles.keys() == {"zh-Hans", "danmaku"}
+    assert files["BV1"].missing(target.media).subtitle_langs == ["en"]
+    assert files["BV2"].missing(target.media).subtitle_langs == ["en", "zh-Hans"]
+    target.media.subtitle_langs = []
+    assert not files["BV2"].missing(target.media).write_subtitles
 
 
 @pytest.mark.parametrize("source,vid,code,lang", [
