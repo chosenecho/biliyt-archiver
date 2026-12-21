@@ -145,6 +145,12 @@ def test_multipart_full_and_dry_run(tmp_path):
             archive = self.opts["download_archive"]
             assert "mock BV1_p1" in archive and f"mock BV1_p{part}" not in archive
             archive.add(f"mock BV1_p{part}")
+            path = root / f"same title {part}.mp4"
+            path.write_bytes(b"saved")
+            self.opts["postprocessor_hooks"][0]({
+                "status": "finished", "postprocessor": "MoveFiles",
+                "info_dict": {"filepath": str(path)},
+            })
             return 0
 
     engine = SyncEngine(state, ydl_factory=lambda opts: Parts(opts, feed, set()),

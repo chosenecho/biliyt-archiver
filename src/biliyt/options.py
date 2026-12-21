@@ -18,16 +18,16 @@ from .platform import Platform
 
 
 class ExtractM4APP(FFmpegExtractAudioPP):
-    """Only let yt-dlp delete a source it actually downloaded for this item."""
+    """Extract in private scratch space, then move only the M4A into the archive."""
 
     def __init__(self, downloader):
         super().__init__(downloader, preferredcodec="m4a", nopostoverwrites=True)
 
     def run(self, info):
-        if not info.get("__real_download") and info["ext"] == "m4a":
-            return [], info
+        final = Path(self._downloader.prepare_filename(info, "subtitle"))
         remove, result = super().run(info)
-        return (remove if info.get("__real_download") else []), result
+        result["__finaldir"] = str(final.parent)
+        return remove, result
 
 
 def detect_js_runtimes(setting: str | None) -> dict[str, dict[str, str | None]]:

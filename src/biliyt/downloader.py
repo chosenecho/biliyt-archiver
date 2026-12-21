@@ -7,9 +7,11 @@ import random
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Callable, Literal
 from urllib.parse import parse_qs, urlsplit
 
@@ -20,7 +22,8 @@ from yt_dlp.postprocessor.ffmpeg import FFmpegSubtitlesConvertorPP
 from .bilibili.archiver import BilibiliArchiver, ExtendedProbeSummary
 from .config import ResolvedTarget
 from .options import ExtractM4APP, build_daterange, build_download_opts, build_probe_opts, evaluate_video_filters
-from .outputs import SUBS, VIDEO, Files, LocalFiles, RepairEmptyFilesPP, requested
+from .outputs import SUBS, Files, LocalFiles, ProtectOutputsPP, requested
+from .parts import require_pagelist
 from .platform import Platform, is_playlist
 from .state import RunReport, StateStore, TargetRunSummary
 
@@ -155,8 +158,8 @@ class _SubtitleSelectionPP(PostProcessor):
             else:
                 selected.pop("danmaku", None)
         if self.existing:
-            for lang in self.existing.subtitles:
-                selected.pop(lang, None)
+            saved = {lang.casefold() for lang in self.existing.subtitles}
+            selected = {lang: track for lang, track in selected.items() if lang.casefold() not in saved}
         info["requested_subtitles"] = selected
         return [], info
 
@@ -291,7 +294,7 @@ class SyncEngine:
                     item = entry_type(url, video_id, title, status, reason, duration, upload_date)
                     if isinstance(item, _PlannedEntry):
                         total = _expected_part_count(entry) if target.platform == Platform.BILIBILI else None
-                        self._plan_files(target, item, local, total, check_single=full and raw_entries is not None)
+                        self._plan_files(target, item, local, total, listing=entry, check_single=full and raw_entries is not None)
                     result.entries.append(item)
                     if early_stop_after is not None and consecutive_archived >= early_stop_after:
                         result.early_stopped = True
@@ -307,6 +310,8 @@ class SyncEngine:
         opts = build_probe_opts(target, full=True, logger=logger)
         opts["ignoreerrors"] = False
         with self._ydl_factory(opts) as ydl:
+            if target.platform == Platform.BILIBILI and "p" not in parse_qs(urlsplit(url).query):
+                require_pagelist(ydl)
             info = ydl.extract_info(url, download=False) or {}
             if info.get("entries") is not None:
                 info["entries"] = list(info["entries"])
@@ -329,7 +334,7 @@ class SyncEngine:
         return len(entries)
 
     def _plan_files(self, target: ResolvedTarget, item: _PlannedEntry, local: LocalFiles,
-                    total: int | None = None, *, check_single: bool = False) -> None:
+                    total: int | None = None, *, listing: dict | None = None, check_single: bool = False) -> None:
         if not item.video_id or item.status == "filtered":
             return
         detail = None
@@ -358,7 +363,7 @@ class SyncEngine:
                 url = f"{item.url.split('?')[0]}?p={number}" if number else item.url
                 if files.video and missing.write_audio:
                     try:
-                        reason = self._audio_filter(target, url, files, detail if not number else None)
+                        reason = self._audio_filter(target, url, files, None if number else listing, None if number else detail)
                     except Exception as exc:
                         item.plan_error = item.reason = f"{key} 无法核对音频筛选条件: {exc}"
                         return
@@ -370,7 +375,8 @@ class SyncEngine:
         item.status = "pending" if item.parts else "filtered" if skipped else "archived"
         item.reason = " / ".join(descriptions or skipped) or "已齐全"
 
-    def _audio_filter(self, target: ResolvedTarget, url: str, files: Files, detail: dict | None) -> str | None:
+    def _audio_filter(self, target: ResolvedTarget, url: str, files: Files,
+                      listing: dict | None, detail: dict | None) -> str | None:
         # Local extraction bypasses yt-dlp's final match_filter and date check.
         filters = target.filters
         dates = build_daterange(filters)
@@ -385,13 +391,22 @@ class SyncEngine:
                 pass
         if not isinstance(info, dict):
             info = {}
+        # A flat listing can omit tags. Never decide today's keyword match
+        # from an old title or tag list when a fresh lookup is needed.
+        current = {k: v for k, v in (listing or {}).items() if v is not None}
+        if not detail and (
+            not current or (dates and not current.get("upload_date"))
+            or (filters.min_views and "view_count" not in current)
+            or ((filters.min_duration or filters.max_duration) and "duration" not in current)
+            or ((filters.include_keywords or filters.exclude_keywords) and not {"title", "tags"} <= current.keys())
+            or (filters.skip_shorts and target.platform == Platform.YOUTUBE)
+        ):
+            detail = self._video_detail(target, url)
         if detail:
-            info.update(detail)
-        elif (not info or (dates and not info.get("upload_date"))
-              or (filters.min_views and info.get("view_count") is None)
-              or ((filters.min_duration or filters.max_duration) and info.get("duration") is None)
-              or ((filters.include_keywords or filters.exclude_keywords) and not {"title", "tags"} <= info.keys())):
-            info.update(self._video_detail(target, url))
+            current.update(detail)
+            # No tags on the current detail page means old tags are no longer evidence.
+            current.setdefault("tags", [])
+        info.update(current)
         if dates and info.get("upload_date") and info["upload_date"] not in dates:
             return f"发布日期不在范围内 ({info['upload_date']})"
         return evaluate_video_filters(info, filters, target.platform)
@@ -448,6 +463,19 @@ class SyncEngine:
         info_files: list[Path] = []
 
         def download(options: dict[str, Any]) -> None:
+            # yt-dlp checks both home and temp for a reusable source. Isolate
+            # both so a combined stream never takes over an archived video.
+            audio_only = media.write_audio and not media.write_video
+            scratch = TemporaryDirectory(dir=target.temp_dir or target.download_dir) if audio_only else nullcontext()
+            with scratch as work:
+                if work:
+                    home = options["paths"]["home"]
+                    options = {**options, "paths": {
+                        "home": work, "temp": work, "subtitle": home, "thumbnail": home, "infojson": home,
+                    }}
+                run_download(options)
+
+        def run_download(options: dict[str, Any]) -> None:
             with self._ydl_factory(options) as ydl:
                 if hasattr(ydl, "add_post_processor"):
                     if media.write_audio and not media.write_video:
@@ -459,8 +487,8 @@ class SyncEngine:
                             ydl.add_post_processor(_DetachDanmakuPP(), when="before_dl")
                             if media.subtitle_format != "original":
                                 ydl.add_post_processor(FFmpegSubtitlesConvertorPP(ydl, media.subtitle_format), when="before_dl")
-                    if existing is not None and video_id and hasattr(ydl, "prepare_filename"):
-                        ydl.add_post_processor(RepairEmptyFilesPP(target, video_id), when="video")
+                    if video_id and hasattr(ydl, "prepare_filename"):
+                        ydl.add_post_processor(ProtectOutputsPP(target, video_id), when="video")
                     ydl.add_post_processor(_CollectInfoJsonPP(info_files.append), when="after_move")
                 ydl.download([url])
 
@@ -479,6 +507,7 @@ class SyncEngine:
             self._emit("progress", target_id=target.id, url=url, title=title, data=data)
 
         outputs: set[Path] = set()
+        media_files: dict[str, Path] = {}
         sidecar_ids: set[str] = set()
         subtitle_failure = ""
 
@@ -493,7 +522,15 @@ class SyncEngine:
                 metadata = Path(info["infojson_filename"])
                 if metadata.is_file() and metadata.stat().st_size:
                     outputs.add(metadata)
-            if not sidecars_only and final.is_file() and final.stat().st_size:
+            if not sidecars_only:
+                key = str(info.get("id") or video_id or "")
+                if saved := info.get("__biliyt_saved_media"):
+                    final = Path(saved)
+                if not final.is_file() or not final.stat().st_size:
+                    raise RuntimeError(f"媒体文件缺失或为空: {final}")
+                if not media.write_video and final.suffix.lower() != ".m4a":
+                    raise RuntimeError(f"未生成 M4A 音频: {final}")
+                media_files[key] = final
                 outputs.add(final)
             for src, dst in (info.get("__files_to_move") or {}).items():
                 file = Path(dst) if dst else final.parent / Path(src).name
@@ -532,14 +569,20 @@ class SyncEngine:
                 logger.errors.clear()
                 if media.write_video or media.write_audio or media.write_info_json or media.write_thumbnail:
                     download(_without_subtitles(opts))
+            if not sidecars_only:
+                if downloaded_flag and not media_files:
+                    raise RuntimeError("未找到已完成的媒体文件")
+                for line in archive.added:
+                    if line.partition(" ")[2] not in media_files:
+                        raise RuntimeError(f"归档记录缺少对应媒体文件: {line}")
             if media.write_video and media.write_audio:
                 from .media import extract_audio
-                for video in outputs:
-                    if video.suffix.lower() in VIDEO:
-                        extract_audio(video)
+                for video in media_files.values():
+                    extract_audio(video)
         except (OSError, RuntimeError, yt_dlp.utils.YoutubeDLError) as exc:
-            if archive.added:
-                self.state.append_archive_entries(target.id, archive.added)
+            completed = [line for line in archive.added if line.partition(" ")[2] in media_files]
+            if completed:
+                self.state.append_archive_entries(target.id, completed)
             return failed(str(exc))
 
         # Sidecar-only downloads can finish without media progress or an archive event.
@@ -548,7 +591,7 @@ class SyncEngine:
                 archive.add(f"{target.platform.value} {key}")
         if archive.added and (not sidecars_only or outputs):
             self.state.append_archive_entries(target.id, archive.added)
-        if outputs or (not sidecars_only and (downloaded_flag or archive.added)):
+        if outputs:
             info_files.extend(p for p in outputs if p.name.endswith(".info.json") and p not in info_files)
             try:
                 if media.write_info_json or info_files:
@@ -847,7 +890,7 @@ class SyncEngine:
                     if local is None:
                         local = LocalFiles(target, self.state.read_archive_video_ids(tid))
                     item = _PlannedEntry(rec.url, rec.video_id, rec.title or "", "pending")
-                    self._plan_files(target, item, local)
+                    self._plan_files(target, item, local, check_single=True)
                     if item.status == "filtered":
                         outcome, detail = "filtered", item.reason
                     elif item.status == "archived":

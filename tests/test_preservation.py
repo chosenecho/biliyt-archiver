@@ -1,0 +1,134 @@
+"""Exercise conversion guards with yt-dlp's real file writers, offline."""
+
+from dataclasses import replace
+
+import pytest
+from test_media import local_ydl as local_ydl
+from test_media import sample_files as sample_files
+from test_media import target_for
+
+from biliyt.downloader import SyncEngine
+from biliyt.options import build_download_opts
+from biliyt.outputs import ProtectOutputsPP
+from biliyt.state import StateStore
+
+STEM = "2026-01-01 - demo [BVdemo]"
+
+
+@pytest.mark.parametrize("conflict", [True, False])
+@pytest.mark.parametrize("suffix", [".jpg", ".png", ".webp", ".zh.srt", ".zh.ass", ".zh.vtt", ".ZH.vtt"])
+def test_preserve_conversion_files(tmp_path, local_ydl, conflict, suffix):
+    cover = suffix in {".jpg", ".png", ".webp"}
+    target = target_for(tmp_path, write_thumbnail=cover, convert_thumbnail="png",
+                        write_subtitles=not cover, subtitle_langs=["all"], subtitle_format="vtt")
+    root = target.download_dir
+    root.mkdir(parents=True)
+    original = root / (STEM + suffix)
+    original.write_bytes(b"original")
+    stamp = original.stat().st_mtime_ns
+    metadata = root / (STEM + ".info.json")
+    if conflict:
+        metadata.write_bytes(b'{"id":"BVother"}')
+    state = StateStore(target.state_dir)
+    engine = SyncEngine(state, ydl_factory=local_ydl)
+    result = engine.sync_target(target, full=conflict)
+    assert original.read_bytes() == b"original" and original.stat().st_mtime_ns == stamp
+    if conflict:
+        assert result.failed == 1 and state.load_failed()
+        assert metadata.read_bytes() == b'{"id":"BVother"}'
+        assert set(root.iterdir()) == {original, metadata}
+    else:
+        assert not result.failed, result.errors
+        expected = {original} if cover else {original, root / (STEM + ".en.vtt")}
+        if suffix == ".ZH.vtt" and original != root / (STEM + ".zh.vtt"):
+            expected.add(root / (STEM + ".zh.vtt"))
+        assert set(root.iterdir()) == expected
+
+
+def test_full_backfill_language_case_preserves_original(tmp_path, local_ydl):
+    target = target_for(tmp_path, write_subtitles=True, subtitle_langs=["all"], subtitle_format="vtt")
+    target.download_dir.mkdir(parents=True)
+    original = target.download_dir / (STEM + ".ZH.vtt")
+    original.write_bytes(b"original")
+    stamp = original.stat().st_mtime_ns
+    engine = SyncEngine(StateStore(target.state_dir), ydl_factory=local_ydl)
+    result = engine.sync_target(target, full=True)
+    assert result.downloaded == 1 and not result.failed
+    assert original.read_bytes() == b"original" and original.stat().st_mtime_ns == stamp
+    assert set(target.download_dir.iterdir()) == {original, target.download_dir / (STEM + ".en.vtt")}
+
+
+@pytest.mark.parametrize("conflict", [True, False])
+def test_repair_configured_temp_video(tmp_path, local_ydl, conflict):
+    temp = tmp_path / "scratch"
+    temp.mkdir()
+    target = replace(target_for(tmp_path, write_video=True), temp_dir=temp)
+    video = temp / (STEM + ".mp4")
+    video.touch()
+    if conflict:
+        video.with_suffix(".info.json").write_bytes(b'{"id":"BVother"}')
+    engine = SyncEngine(StateStore(target.state_dir), ydl_factory=local_ydl)
+    result = engine.sync_target(target, full=True)
+    if conflict:
+        assert result.failed == 1 and video.read_bytes() == b""
+    else:
+        assert result.downloaded == 1, result.errors
+        assert not video.exists()
+        assert (target.download_dir / video.name).stat().st_size
+
+
+@pytest.mark.parametrize("audio_only", [False, True])
+def test_no_progress_preserves_media_while_adding_sidecars(tmp_path, local_ydl, sample_files, audio_only):
+    target = target_for(tmp_path, write_audio=audio_only, write_video=not audio_only,
+                        write_info_json=True, write_subtitles=True, subtitle_langs=["zh"])
+    target.download_dir.mkdir(parents=True)
+    media = target.download_dir / (STEM + (".m4a" if audio_only else ".mp4"))
+    media.write_bytes(sample_files[int(audio_only)].read_bytes())
+    stamp = media.read_bytes(), media.stat().st_mtime_ns
+    state = StateStore(target.state_dir)
+    engine = SyncEngine(state, ydl_factory=local_ydl)
+    result = engine.sync_target(target)
+    assert result.downloaded == 1 and not result.failed, result.errors
+    assert (media.read_bytes(), media.stat().st_mtime_ns) == stamp
+    assert media.with_suffix(".zh.srt").stat().st_size
+    assert b"__biliyt_saved_media" not in media.with_suffix(".info.json").read_bytes()
+    assert state.read_archive_video_ids(target.id) == {"BVdemo"}
+    assert engine.sync_target(target).already_archived == 1
+
+
+def test_nonempty_temporary_subtitle_is_not_a_finished_output(tmp_path, local_ydl):
+    temp = tmp_path / "scratch"
+    temp.mkdir()
+    target = replace(target_for(tmp_path, write_subtitles=True, subtitle_langs=["zh"],
+                                subtitle_format="vtt"), temp_dir=temp)
+    source = temp / (STEM + ".zh.srt")
+    source.write_bytes(b"original")
+    engine = SyncEngine(StateStore(target.state_dir), ydl_factory=local_ydl)
+    assert engine.sync_target(target, full=True).failed == 1
+    assert source.read_bytes() == b"original"
+    assert not list(target.download_dir.iterdir())
+
+
+@pytest.mark.parametrize("location", ["temp", "outside", "directory"])
+def test_whole_video_checks_part_id_and_temp_root(tmp_path, local_ydl, location):
+    target = replace(target_for(tmp_path, write_video=True), temp_dir=tmp_path / "scratch")
+    opts = build_download_opts(target, archive_path=None)
+    if location == "outside":
+        opts["paths"]["temp"] = str(tmp_path / "outside")
+    info = {"id": "BVdemo_p1", "title": "demo", "upload_date": "20260101", "ext": "mp4"}
+    with local_ydl(opts) as ydl:
+        pp = ProtectOutputsPP(target, "BVdemo")
+        ydl.add_post_processor(pp, when="video")
+        path = (tmp_path / ("outside" if location == "outside" else "scratch")) / "2026-01-01 - demo [BVdemo_p1].mp4"
+        path.parent.mkdir()
+        if location == "directory":
+            path.mkdir()
+        else:
+            path.touch()
+        if location == "temp":
+            pp.run(info)
+            assert not path.exists()
+        else:
+            with pytest.raises(RuntimeError):
+                pp.run(info)
+            assert path.exists()

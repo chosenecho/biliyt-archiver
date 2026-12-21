@@ -6,7 +6,8 @@ import json
 import re
 import sqlite3
 from bisect import bisect_left
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -578,6 +579,7 @@ class ArchiveDB:
         info_json_relpath: str | None = None,
         subtitle_relpath: str | None = None,
         thumbnail_relpath: str | None = None,
+        index_subtitle: bool = True,
     ) -> None:
         video_id = str(info.get("id") or info.get("display_id") or "")
         if not video_id:
@@ -656,7 +658,7 @@ class ArchiveDB:
                 published_at=upload_date,
                 source_url=url,
             )
-            if subtitle_text.strip():
+            if index_subtitle and subtitle_text.strip():
                 self._upsert_fts(
                     target_id=target_id,
                     kind="subtitle",
@@ -1151,6 +1153,7 @@ def _matches_subtitle(path: Path, stem: str) -> bool:
 
 def index_subtitle_file(
     db: ArchiveDB, target: ResolvedTarget, path: Path, *, errors: list[str] | None = None,
+    info: dict[str, Any] | None = None, body: str | None = None,
 ) -> bool:
     """Index one language by relative file name, with optional sibling metadata."""
     if not path.is_absolute():
@@ -1158,19 +1161,21 @@ def index_subtitle_file(
     rel = _rel_posix(path, target.download_dir)
     if not rel or path.suffix.lower() not in {".srt", ".vtt"} or not path.is_file():
         return False
-    info = {}
-    for stem in dict.fromkeys((path.stem, path.stem.rsplit(".", 1)[0])):
-        sibling = path.with_name(stem + ".info.json")
-        if sibling.is_file():
-            try:
-                value = json.loads(sibling.read_text(encoding="utf-8"))
-                if isinstance(value, dict) and not is_playlist(value):
-                    info = value
-            except (OSError, ValueError):
-                pass  # A damaged metadata file must not hide usable subtitles.
-            break
+    if info is None:
+        info = {}
+        for stem in dict.fromkeys((path.stem, path.stem.rsplit(".", 1)[0])):
+            sibling = path.with_name(stem + ".info.json")
+            if sibling.is_file():
+                try:
+                    value = json.loads(sibling.read_text(encoding="utf-8"))
+                    if isinstance(value, dict) and not is_playlist(value):
+                        info = value
+                except (OSError, ValueError):
+                    pass  # A damaged metadata file must not hide usable subtitles.
+                break
     try:
-        body = extract_srt_plain_text(path)
+        if body is None:
+            body = extract_srt_plain_text(path)
     except OSError as exc:
         if errors is not None:
             errors.append(f"{path}: {exc}")
@@ -1239,7 +1244,7 @@ def index_video_info_file(
     errors: list[str] | None = None,
     paths: dict[str, Path | str | None] | None = None,
     subtitle_cache: dict[Path, list[Path]] | None = None,
-    indexed_subtitles: set[Path] | None = None,
+    subtitle_results: dict[Path, bool] | None = None,
 ) -> bool:
     """Index one downloaded video's `.info.json` and sibling media/subtitle/thumbnail files."""
     try:
@@ -1278,7 +1283,17 @@ def index_video_info_file(
         resolved[kind] = chosen if (chosen and chosen.is_file()) else None
 
     subtitle_path = resolved["subtitle"]
-    subtitle_text = extract_srt_plain_text(subtitle_path) if subtitle_path else ""
+    subtitle_text = ""
+    if subtitle_path:
+        try:
+            subtitle_text = extract_srt_plain_text(subtitle_path)
+        except Exception as exc:
+            if subtitle_results is None:
+                raise
+            if errors is not None:
+                errors.append(f"{subtitle_path}: {exc}")
+            subtitle_results[subtitle_path] = False
+            subtitle_path = None
     db.upsert_video(
         target_id=target.id,
         platform=target.platform.value,
@@ -1288,14 +1303,36 @@ def index_video_info_file(
         info_json_relpath=_rel_posix(info_file, target.download_dir),
         subtitle_relpath=_rel_posix(subtitle_path, target.download_dir),
         thumbnail_relpath=_rel_posix(resolved["thumbnail"], target.download_dir),
+        index_subtitle=subtitle_results is None,
     )
-    if subtitle_path and indexed_subtitles is not None and subtitle_text.strip():
-        indexed_subtitles.add(subtitle_path)
     for path in subtitles:
-        if path != subtitle_path and index_subtitle_file(db, target, path, errors=errors):
-            if indexed_subtitles is not None:
-                indexed_subtitles.add(path)
+        if subtitle_results is None:
+            if path != subtitle_path:
+                index_subtitle_file(db, target, path, errors=errors)
+        elif path not in subtitle_results:
+            subtitle_results[path] = False
+            with _rebuild_file(db, path, errors):
+                subtitle_results[path] = index_subtitle_file(
+                    db, target, path, errors=errors, info=info,
+                    body=subtitle_text if path == subtitle_path else None,
+                )
     return True
+
+
+@contextmanager
+def _rebuild_file(db: ArchiveDB, path: Path, errors: list[str] | None) -> Iterator[None]:
+    """Roll back partial writes for this file without discarding the rebuild batch."""
+    db._conn.execute("SAVEPOINT archive_file")
+    try:
+        yield
+    except BaseException as exc:
+        db._conn.execute("ROLLBACK TO archive_file")
+        if not isinstance(exc, Exception):
+            raise
+        if errors is not None:
+            errors.append(f"{path}: {exc}")
+    finally:
+        db._conn.execute("RELEASE archive_file")
 
 
 def _index_comment_bundle(
@@ -1372,7 +1409,7 @@ def rebuild_target_from_disk(
 
     # 2. Videos & sibling video comments
     subtitles: dict[Path, list[Path]] = {}
-    indexed_subtitles: set[Path] = set()
+    subtitle_results: dict[Path, bool] = {}
     attempted_comments: set[Path] = set()
     with db._conn:
         for i, info_file in enumerate(sorted(root.rglob("*.info.json"))):
@@ -1380,10 +1417,13 @@ def rebuild_target_from_disk(
                 db._conn.commit()
             if not db._conn.in_transaction:
                 db._conn.execute("BEGIN")
-            if not index_video_info_file(
-                db, target, info_file, errors=errors, subtitle_cache=subtitles,
-                indexed_subtitles=indexed_subtitles,
-            ):
+            indexed = False
+            with _rebuild_file(db, info_file, errors):
+                indexed = index_video_info_file(
+                    db, target, info_file, errors=errors, subtitle_cache=subtitles,
+                    subtitle_results=subtitle_results,
+                )
+            if not indexed:
                 continue
             counts["videos"] += 1
             comments_file = info_file.with_name(info_file.name.removesuffix(".info.json") + ".comments.json")
@@ -1414,6 +1454,7 @@ def rebuild_target_from_disk(
     dyn_root = root / "dynamics"
     if dyn_root.is_dir():
         for dyn_file in sorted(dyn_root.glob("*/dynamic.json")):
+            source_file = dyn_file
             try:
                 item = json.loads(dyn_file.read_text(encoding="utf-8"))
                 dyn_id = str(item.get("id_str") or "")
@@ -1438,6 +1479,7 @@ def rebuild_target_from_disk(
                     basic = item.get("basic") or {}
                     default_oid = str(basic.get("comment_id_str") or dyn_id)
                     default_rtype = int(basic.get("comment_type") or 17)
+                    source_file = comments_file
                     attempted_comments.add(comments_file)
                     counts["comments"] += _index_comment_bundle(
                         db,
@@ -1451,12 +1493,13 @@ def rebuild_target_from_disk(
                         up_uid=up_uid,
                     )
             except Exception as exc:
-                _record_err(dyn_file, exc)
+                _record_err(source_file, exc)
 
     # 4. Articles & comments
     art_root = root / "articles"
     if art_root.is_dir():
         for art_file in sorted(art_root.glob("*/article.json")):
+            source_file = art_file
             try:
                 payload = json.loads(art_file.read_text(encoding="utf-8"))
                 meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
@@ -1479,6 +1522,7 @@ def rebuild_target_from_disk(
                 counts["articles"] += 1
                 comments_file = art_file.with_name("comments.json")
                 if comments_file.is_file():
+                    source_file = comments_file
                     attempted_comments.add(comments_file)
                     counts["comments"] += _index_comment_bundle(
                         db,
@@ -1492,13 +1536,15 @@ def rebuild_target_from_disk(
                         up_uid=up_uid,
                     )
             except Exception as exc:
-                _record_err(art_file, exc)
+                _record_err(source_file, exc)
 
     # Subtitles and comment bundles can exist without any carrier metadata.
     for path in sorted(root.rglob("*")):
         if path.suffix.lower() in {".srt", ".vtt"}:
-            if path not in indexed_subtitles and index_subtitle_file(db, target, path, errors=errors):
-                indexed_subtitles.add(path)
+            if path not in subtitle_results:
+                # No successfully indexed carrier. Never reopen rejected metadata.
+                with _rebuild_file(db, path, errors):
+                    subtitle_results[path] = index_subtitle_file(db, target, path, errors=errors, info={})
             continue
         if path.suffix.lower() != ".json" or path in attempted_comments:
             continue
@@ -1519,7 +1565,7 @@ def rebuild_target_from_disk(
         except Exception as exc:
             _record_err(path, exc)
 
-    counts["subtitles"] = len(indexed_subtitles)
+    counts["subtitles"] = sum(subtitle_results.values())
 
     # 5. Favorites
     fav_root = root / "favorites"

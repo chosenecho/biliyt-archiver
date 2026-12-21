@@ -43,6 +43,59 @@ def test_rebuild_can_resume_after_interruption(tmp_path: Path, monkeypatch) -> N
         assert len(db.search("可恢复")) == 1
 
 
+@pytest.mark.parametrize("bad_field", [{"duration": {"seconds": 12}}, {"title": "\ud800"}])
+def test_rebuild_skips_unbindable_metadata_only(tmp_path: Path, bad_field: dict) -> None:
+    cfg = AppConfig(targets=[TargetConfig(id="demo", source="42")])
+    target = resolve_target(cfg, cfg.targets[0], tmp_path)
+    root = target.download_dir
+    root.mkdir(parents=True)
+    for name in ("A", "B", "C"):
+        info = {"id": name, "title": f"sample {name}"}
+        if name == "B":
+            info.update(bad_field)
+        (root / f"{name}.info.json").write_text(json.dumps(info), encoding="utf-8")
+    (root / "B.zh.srt").write_text("独立字幕", encoding="utf-8")
+    errors = []
+    with ArchiveDB(target.state_dir / "biliyt.db") as db:
+        counts = rebuild_target_from_disk(db, target, errors=errors)
+        assert counts["videos"] == 2 and counts["subtitles"] == 1
+        assert len(errors) == 1 and "B.info.json" in errors[0]
+        assert {h.item_id for h in db.search("sample")} == {"A", "C"}
+        hit, = db.search("独立字幕")
+        assert hit.item_id == hit.local_path == "B.zh.srt" and not hit.source_url
+
+
+def test_rebuild_rolls_back_only_failed_file(tmp_path: Path, monkeypatch) -> None:
+    cfg = AppConfig(targets=[TargetConfig(id="demo", source="42")])
+    target = resolve_target(cfg, cfg.targets[0], tmp_path)
+    root = target.download_dir
+    root.mkdir(parents=True)
+    for name in ("A", "B", "C"):
+        (root / f"{name}.info.json").write_text(json.dumps({"id": name, "title": f"sample {name}"}))
+        (root / f"{name}.zh.srt").write_text("sample subtitle")
+    (root / "C.en.srt").write_text("sample subtitle")
+    (root / "orphan.srt").write_text("sample subtitle")
+    failures = ["B.info.json", "C.zh.srt", "orphan.srt"]
+    errors = []
+    with ArchiveDB(target.state_dir / "biliyt.db") as db:
+        original = db._upsert_fts
+
+        def fail_after_insert(**kwargs):
+            original(**kwargs)
+            if kwargs["local_path"] in failures:
+                raise sqlite3.IntegrityError("failed after insert")
+
+        monkeypatch.setattr(db, "_upsert_fts", fail_after_insert)
+        counts = rebuild_target_from_disk(db, target, errors=errors)
+        assert errors == [f"{root / name}: failed after insert" for name in failures]
+        assert not db._conn.in_transaction
+        assert counts["videos"] == db.stats()["counts"]["videos"] == 2
+        assert counts["subtitles"] == 3
+        assert {h.local_path for h in db.search("sample")} == {
+            "A.info.json", "A.zh.srt", "B.zh.srt", "C.info.json", "C.en.srt",
+        }
+
+
 def test_extract_srt_plain_text(tmp_path: Path) -> None:
     srt = tmp_path / "demo.ai-zh.srt"
     srt.write_text(

@@ -38,14 +38,22 @@ class _FakeYDL:
         entries = self.feed[:limit] if limit else self.feed
         return {"entries": entries}
 
+    def finish_media(self, vid: str, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"video")
+        for hook in self.opts.get("postprocessor_hooks", []):
+            hook({"status": "finished", "postprocessor": "MoveFiles",
+                  "info_dict": {"id": vid, "filepath": str(path)}})
+
     def download(self, urls: list[str]) -> int:
         url = urls[0]
         if url in self.fail_urls:
             raise yt_dlp.utils.DownloadError("simulated network error")
 
+        vid = url.rsplit("/", 1)[-1].replace("watch?v=", "")
+        self.finish_media(vid, Path(self.opts["paths"]["home"]) / f"{vid.replace('?p=', '_p')}.mock")
         archive = self.opts.get("download_archive")
         if archive is not None:
-            vid = url.rsplit("/", 1)[-1].replace("watch?v=", "")
             if isinstance(archive, set):
                 archive.add(f"mock {vid}")
             else:  # The benchmark also runs against the file-based baseline.
@@ -67,11 +75,18 @@ def test_real_yt_dlp_archive_on_partial_failure(tmp_path: Path) -> None:
         def download(self, urls):
             assert self.in_download_archive({"id": "BV1_p1", "ie_key": "Bilibili"})
             for part in (3, 2, 3):
+                path = t.download_dir / f"BV1_p{part}.mp4"
+                path.write_bytes(b"media")
+                self.params["postprocessor_hooks"][0]({
+                    "status": "finished", "postprocessor": "MoveFiles",
+                    "info_dict": {"id": f"BV1_p{part}", "filepath": str(path)},
+                })
                 self.record_download_archive({"id": f"BV1_p{part}", "ie_key": "Bilibili"})
+            self.record_download_archive({"id": "BV1_p4", "ie_key": "Bilibili"})
             raise yt_dlp.utils.DownloadError("later part failed")
 
     engine = SyncEngine(store, ydl_factory=lambda opts: LocalYDL(
-        {"download_archive": opts["download_archive"], "quiet": True}, auto_init=False,
+        opts, auto_init=False,
     ))
     outcome, _ = engine._download_single(t, "demo", video_id="BV1")
     assert outcome == "failed"
@@ -108,7 +123,7 @@ def test_partial_bilibili_retry_and_full_refresh(tmp_path):
             vid = f"BVdemo_p{part}"
             path = target.download_dir / f"demo [{vid}].mp4"
             assert not path.exists()
-            path.write_bytes(b"video")
+            self.finish_media(vid, path)
             self.opts["download_archive"].add(f"bilibili {vid}")
             if url == base:
                 raise yt_dlp.utils.DownloadError("P2 failed")
@@ -154,7 +169,7 @@ def test_partial_bilibili_retry_and_full_refresh(tmp_path):
     assert downloads[-1] == base + "?p=4" and probes == [] and not store.load_failed()
 
 
-@pytest.mark.parametrize("previous", ["playlist", "video"])
+@pytest.mark.parametrize("previous", ["playlist", "video", "failed_check"])
 def test_backfill_detects_parts_with_only_base_metadata(tmp_path, previous):
     import json
 
@@ -165,7 +180,7 @@ def test_backfill_detects_parts_with_only_base_metadata(tmp_path, previous):
     base = "https://www.bilibili.com/video/BVdemo"
     t.download_dir.mkdir(parents=True)
     info = t.download_dir / "demo [BVdemo].info.json"
-    info.write_text(json.dumps({"id": "BVdemo", "_type": previous}))
+    info.write_text(json.dumps({"id": "BVdemo", "_type": "playlist" if previous == "playlist" else "video"}))
     before = info.read_bytes()
     if previous == "playlist":
         store.record_failure(target_id=t.id, platform="bilibili", url=base, video_id="BVdemo", error="P1 failed")
@@ -173,11 +188,16 @@ def test_backfill_detects_parts_with_only_base_metadata(tmp_path, previous):
         store.append_archive_entries(t.id, ["bilibili BVdemo"])
     downloads = []
 
+    probes = []
+
     class Parts(_FakeYDL):
         def extract_info(self, url, download=False):
             if url == t.url:
                 return {"entries": [{"id": "BVdemo", "url": base}]}
             assert url == base
+            probes.append(url)
+            if previous == "failed_check" and len(probes) <= 2:
+                raise yt_dlp.utils.DownloadError("detail unavailable")
             return {"entries": [{"url": f"{base}?p={n}"} for n in (1, 2)]}
 
         def download(self, urls):
@@ -193,7 +213,16 @@ def test_backfill_detects_parts_with_only_base_metadata(tmp_path, previous):
             return 0
 
     engine = SyncEngine(store, ydl_factory=lambda opts: Parts(opts, [], set()))
-    if previous == "playlist":
+    if previous == "failed_check":
+        assert engine.sync_target(t, full=True).failed == 1
+        pending, = store.load_failed()
+        assert pending.url == base and not downloads
+        assert engine.retry_failed({t.id: t})[0].failed == 1
+        pending, = store.load_failed()
+        assert pending.url == base and not downloads
+        result, = engine.retry_failed({t.id: t})
+        assert probes == [base, base, base]
+    elif previous == "playlist":
         result, = engine.retry_failed({t.id: t})
     else:
         assert engine.sync_target(t).already_archived == 1

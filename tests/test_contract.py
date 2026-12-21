@@ -89,6 +89,26 @@ def test_retry_restores_mixed_sidecars_without_rewriting_originals(sample, tmp_p
     assert {p: p.read_bytes() for p in stem.parent.iterdir()} == originals
 
 
+def test_invalid_video_field_preserves_independent_files(sample, tmp_path):
+    bili, _ = targets(sample, tmp_path)
+    root = bili.download_dir
+    path = next(root.glob("videos/*_p1*.info.json"))
+    path.write_bytes(b'{"id":"BVdemo","duration":{"seconds":12}}')
+    originals = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    with ArchiveDB(tmp_path / "rebuild.db") as db:
+        for _ in range(2):
+            errors = []
+            counts = rebuild_target_from_disk(db, bili, errors=errors)
+            assert len(errors) == 1 and str(path) in errors[0]
+            assert counts["videos"] == 1 and counts["subtitles"] == 2
+            assert db.stats()["counts"]["comments"] == counts["comments"] == 28
+            for query, suffix in (("字幕检索样本", ".zh.srt"), ("Multilingual", ".en.vtt")):
+                hit, = db.search(query)
+                assert hit.local_path == path.relative_to(root).as_posix().removesuffix(".info.json") + suffix
+                assert hit.item_id == hit.local_path and not hit.source_url
+            assert {p: p.read_bytes() for p in root.rglob("*") if p.is_file()} == originals
+
+
 def test_lossy_restore_is_rejected(sample, tmp_path):
     restored = copytree(sample, tmp_path / "restored")
     root = restored / "bilibili/bili_test"

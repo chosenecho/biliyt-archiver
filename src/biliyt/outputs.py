@@ -41,7 +41,8 @@ class Files:
     subtitles: dict[str, Path] = field(default_factory=dict)
 
     def missing(self, media: MediaConfig) -> MediaConfig:
-        langs = [lang for lang in media.subtitle_langs if lang not in self.subtitles]
+        known = {lang.casefold() for lang in self.subtitles}
+        langs = [lang for lang in media.subtitle_langs if lang.casefold() not in known]
         return media.model_copy(update={
             "write_video": media.write_video and not self.video,
             "write_audio": media.write_audio and not self.audio,
@@ -92,90 +93,146 @@ def _filename_id(stem: str, pattern: re.Pattern | None) -> str | None:
     return None
 
 
-class RepairEmptyFilesPP(PostProcessor):
-    """Run after track selection, before yt-dlp skips existing outputs."""
+class ProtectOutputsPP(PostProcessor):
+    """Check the actual output paths before yt-dlp writes or converts files."""
 
     def __init__(self, target: ResolvedTarget, video_id: str):
         super().__init__()
         self.target = target
         self.video_id = video_id
+        self._write_thumbnail = None
 
-    def _selected(self, info):
-        prepare = self._downloader.prepare_filename
-        ext = info.get("ext")
-        temp = prepare(info, "temp")
-
-        def bases(kind):
-            final = prepare(info, kind)
-            if final:
-                yield final
-                if temp and temp != final:
-                    yield temp
-
-        if self.get_param("writeinfojson") and (name := prepare(info, "infojson")):
-            yield Path(name), ".info.json", "元数据"
-        if not self.get_param("skip_download"):
-            for base in bases(""):
-                path = Path(base)
-                if path.suffix.lower() in VIDEO | AUDIO:
-                    yield path, path.suffix.lower(), "媒体"
-                if self.target.media.write_audio and not self.target.media.write_video and path.suffix != ".m4a":
-                    yield Path(replace_extension(base, "m4a", ext)), ".m4a", "音频"
-        if self.get_param("writethumbnail"):
-            for base in bases("thumbnail"):
-                converted = self.target.media.convert_thumbnail
-                if converted != "none" and info.get("thumbnails"):
-                    yield Path(replace_extension(base, converted, ext)), "." + converted, "封面"
-                for thumb in info.get("thumbnails") or []:
-                    fmt = thumb.get("ext") or determine_ext(thumb["url"], "jpg")
-                    if "." + fmt.lower() in IMAGES:
-                        yield Path(replace_extension(base, fmt, ext)), "." + fmt.lower(), "封面"
-        if self.get_param("writesubtitles") or self.get_param("writeautomaticsub"):
-            for base in bases("subtitle"):
-                for lang, track in (info.get("requested_subtitles") or {}).items():
-                    formats = {track["ext"]}
-                    if lang != "danmaku" and self.target.media.subtitle_format != "original":
-                        formats.add(self.target.media.subtitle_format)
-                    for fmt in formats:
-                        if "." + fmt in SUBS or (lang, fmt) == ("danmaku", "xml"):
-                            yield Path(subtitles_filename(base, lang, fmt, ext)), "sub:" + lang, "字幕"
-
-    def _owned(self, path: Path, expected: str) -> bool:
-        stem, kind = _split(path)
-        pattern = _id_pattern(self.target.filename_template)
-        match = pattern and pattern.fullmatch(stem)
-        if (kind != expected or not match or match[1] != self.video_id
-                or not path.resolve().is_relative_to(self.target.download_dir.resolve())):
-            return False
-        # Metadata takes precedence during scans. Don't discard an empty file
-        # whose sibling identifies a different item, even if the title matches.
-        metadata = path.with_name(stem + ".info.json")
-        if metadata.is_file() and metadata.stat().st_size:
-            try:
-                data = json.loads(metadata.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                return False
-            return isinstance(data, dict) and data.get("id") == self.video_id
-        return True
-
-    def _repair(self, info, path, expected, label):
+    @staticmethod
+    def _status(path: Path, root: Path):
+        if not path.resolve().is_relative_to(root.resolve()):
+            raise RuntimeError(f"输出路径超出配置目录，未修改: {path}")
         try:
             status = path.lstat()
         except FileNotFoundError:
-            return
+            return None
         if not stat.S_ISREG(status.st_mode):
-            raise RuntimeError(f"{label}路径不是普通文件，未修改: {path}")
-        if not status.st_size:
-            if info.get("id") != self.video_id or not self._owned(path, expected):
-                raise RuntimeError(f"无法确认空{label}文件归属，未修改: {path}")
-            if path.lstat() != status:
-                raise RuntimeError(f"{label}文件已变化，未修改: {path}")
-            path.unlink()
+            raise RuntimeError(f"输出路径不是普通文件，未修改: {path}")
+        return status
+
+    def _check_metadata(self, path, root, item_id):
+        status = self._status(path, root)
+        if status and status.st_size:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except ValueError:
+                data = None
+            if not isinstance(data, dict) or data.get("id") != item_id or is_playlist(data):
+                raise RuntimeError(f"元数据归属冲突，未修改: {path}")
 
     def run(self, info):
-        if not self.get_param("simulate"):
-            for path, expected, label in self._selected(info):
-                self._repair(info, path, expected, label)
+        if self.get_param("simulate"):
+            return [], info
+        item_id = info.get("id")
+        if item_id != self.video_id and not (
+            self.target.platform == Platform.BILIBILI
+            and re.fullmatch(re.escape(self.video_id) + r"_p[1-9]\d*", item_id or "")
+        ):
+            raise RuntimeError(f"平台结果与请求 ID 不符，未修改: {item_id}")
+
+        media = self.target.media
+        prepare = self._downloader.prepare_filename
+        ext = info.get("ext")
+        home = self.target.download_dir
+        audio_only = media.write_audio and not media.write_video
+        temp = None if audio_only else prepare(info, "temp")
+        pattern = _id_pattern(self.target.filename_template)
+        empty = {}
+        checked = set()
+
+        def check(kind, formats, lang=None, alternatives=()) -> Path | None:
+            # Check both paths yt-dlp may reuse, including the converter's output.
+            final = prepare(info, kind)
+            if not final:
+                return None
+            bases = [(final, home)]
+            if temp and temp != final and kind != "infojson":
+                bases.append((temp, self.target.temp_dir or home))
+            pending = {}
+            for base, root in bases:
+                metadata = Path(base if kind == "infojson" else replace_extension(base, "info.json", ext))
+                if metadata not in checked:
+                    self._check_metadata(metadata, root, item_id)
+                    checked.add(metadata)
+                # A different finished format also satisfies this language or
+                # cover. Only selected formats are eligible for empty repair.
+                for fmt in formats.union(alternatives):
+                    if lang is not None:
+                        path = Path(subtitles_filename(base, lang, fmt, ext))
+                        expected = "sub:" + lang
+                    else:
+                        path = Path(base) if kind in ("", "infojson") else Path(replace_extension(base, fmt, ext))
+                        expected = "." + fmt.lower()
+                    if fmt not in formats and not path.is_file():
+                        continue
+                    status = self._status(path, root)
+                    if not status:
+                        continue
+                    if lang is not None and path.with_suffix(".info.json").is_file():
+                        # _split gives an exact metadata stem precedence over a
+                        # language suffix. Never convert another item's file.
+                        self._check_metadata(path.with_suffix(".info.json"), root, item_id)
+                    if status.st_size:
+                        if base == final:
+                            return path
+                        if kind:
+                            raise RuntimeError(f"临时文件非空，未修改: {path}")
+                        continue
+                    if fmt not in formats:
+                        continue
+                    stem, actual = _split(path)
+                    match = pattern and pattern.fullmatch(stem)
+                    if actual != expected or not match or match[1] != item_id:
+                        label = "元数据" if kind == "infojson" else "输出"
+                        raise RuntimeError(f"无法确认空{label}文件归属，未修改: {path}")
+                    pending[path] = status
+            empty.update(pending)
+            return None
+
+        if self.get_param("writeinfojson"):
+            check("infojson", {"info.json"})
+        if media.write_video or audio_only:
+            # yt-dlp can still embed metadata in a file it skipped downloading.
+            # Skip the media pipeline entirely, but allow missing sidecars.
+            saved = check("subtitle", {"m4a"}) if audio_only else check("", {ext})
+            self._downloader.params["skip_download"] = bool(saved)
+            self._downloader.params["force_write_download_archive"] = bool(saved)
+            if saved:
+                info["__biliyt_saved_media"] = str(saved)
+
+        # Preserve thumbnail URLs in info.json. Restore the option for each
+        # playlist entry so skipping one cover does not suppress later ones.
+        if self._write_thumbnail is None:
+            self._write_thumbnail = self.get_param("writethumbnail")
+        if self._write_thumbnail:
+            thumbs = info.get("thumbnails") or []
+            formats = {t.get("ext") or determine_ext(t["url"], "jpg") for t in thumbs}
+            if formats and media.convert_thumbnail != "none":
+                formats.add(media.convert_thumbnail)
+            self._downloader.params["writethumbnail"] = not (
+                formats and check("thumbnail", formats, alternatives={f[1:] for f in IMAGES})
+            )
+        if self.get_param("writesubtitles") or self.get_param("writeautomaticsub"):
+            tracks = dict(info.get("requested_subtitles") or {})
+            for lang, track in list(tracks.items()):
+                formats = {track["ext"]}
+                if lang != "danmaku" and media.subtitle_format != "original":
+                    formats.add(media.subtitle_format)
+                    if track["ext"] in {"ttml", "dfxp", "tt"}:
+                        formats.add("srt")
+                alternatives = {f[1:] for f in SUBS} if lang != "danmaku" else set()
+                if check("subtitle", formats, lang, alternatives):
+                    del tracks[lang]
+            info["requested_subtitles"] = tracks
+
+        for path, status in empty.items():
+            if path.lstat() != status:
+                raise RuntimeError(f"文件已变化，未修改: {path}")
+            path.unlink()
         return [], info
 
 

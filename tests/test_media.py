@@ -162,7 +162,7 @@ def test_repair_refuses_conflicting_metadata(tmp_path, local_ydl):
     assert video.read_bytes() == b""
 
 
-@pytest.mark.parametrize("existing", [None, "mp4", "m4a"])
+@pytest.mark.parametrize("existing", [None, "mp4", "m4a", "empty_m4a", "empty_mp4"])
 @pytest.mark.parametrize("separate_temp", [False, True])
 def test_extract_combined_audio(tmp_path, local_ydl, sample_files, existing, separate_temp):
     local_ydl.combined_only = True
@@ -176,12 +176,18 @@ def test_extract_combined_audio(tmp_path, local_ydl, sample_files, existing, sep
         shutil.copyfile(sample_files[0], video)
     elif existing == "m4a":
         audio.write_bytes(b"existing audio")
+    elif existing == "empty_m4a":
+        audio.touch()
+    elif existing == "empty_mp4":
+        video.touch()
 
     engine = SyncEngine(StateStore(target.state_dir), ydl_factory=local_ydl)
-    result = engine.sync_target(target)
+    result = engine.sync_target(target, full=existing == "empty_mp4")
     assert not result.failed, result.errors
     if existing == "mp4":
         assert video.read_bytes() == sample_files[0].read_bytes()
+    elif existing == "empty_mp4":
+        assert video.read_bytes() == b""
     else:
         assert not video.exists()
     if existing == "m4a":
@@ -191,6 +197,56 @@ def test_extract_combined_audio(tmp_path, local_ydl, sample_files, existing, sep
     if target.temp_dir:
         assert not list(target.temp_dir.rglob("*.mp4"))
     assert engine.sync_target(target).already_archived == 1
+
+
+def test_incremental_repairs_empty_video_before_marking_success(tmp_path, local_ydl):
+    t = target_for(tmp_path, write_video=True, embed_metadata=False, embed_chapters=False)
+    t.download_dir.mkdir(parents=True)
+    video = t.download_dir / "2026-01-01 - demo [BVdemo].mp4"
+    video.touch()
+    state = StateStore(t.state_dir)
+    result = SyncEngine(state, ydl_factory=local_ydl).sync_target(t)
+    assert result.downloaded == 1 and not result.failed
+    assert video.stat().st_size and streams(video) == {"video", "audio"}
+    assert state.read_archive_video_ids(t.id) == {"BVdemo"}
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_no_progress_for_missing_or_empty_final_media(tmp_path, local_ydl, moved):
+    t = target_for(tmp_path, write_audio=True)
+    state = StateStore(t.state_dir)
+
+    class Incomplete(local_ydl):
+        def download(self, urls):
+            self.params["download_archive"].add("bilibili BVdemo")
+            for hook in self.params["progress_hooks"]:
+                hook({"status": "finished"})
+            if moved:
+                empty = t.download_dir / "demo [BVdemo].m4a"
+                empty.touch()
+                for hook in self.params["postprocessor_hooks"]:
+                    hook({"status": "finished", "postprocessor": "MoveFiles",
+                          "info_dict": {"id": "BVdemo", "filepath": str(empty)}})
+            return 0
+
+    result = SyncEngine(state, ydl_factory=Incomplete).sync_target(t)
+    assert result.failed == 1 and not result.downloaded and len(state.load_failed()) == 1
+    assert not state.read_archive_video_ids(t.id)
+
+
+def test_audio_with_metadata_and_captions_uses_final_paths(tmp_path, local_ydl):
+    t = target_for(tmp_path, write_audio=True, write_info_json=True, write_thumbnail=True,
+                   write_subtitles=True, subtitle_langs=["zh"], subtitle_format="vtt")
+    t.archive.layout = "grouped"
+    t = replace(t, temp_dir=tmp_path / "scratch")
+    local_ydl.combined_only = True
+    engine = SyncEngine(StateStore(t.state_dir), ydl_factory=local_ydl)
+    result = engine.sync_target(t)
+    assert result.downloaded == 1, result.errors
+    root = t.download_dir / "videos"
+    assert {p.name.split("]")[-1] for p in root.iterdir()} == {".m4a", ".info.json", ".zh.vtt", ".jpg"}
+    assert not list(t.temp_dir.iterdir())
+    assert engine.sync_target(t, full=True).already_archived == 1
 
 
 @pytest.mark.parametrize("grouped", [False, True])
@@ -428,6 +484,31 @@ def test_local_audio_backfill_respects_filters(tmp_path, local_ydl, with_metadat
     t.filters.date_after = None
     assert engine.sync_target(t, full=True).downloaded == 1
     assert streams(audio) == {"audio"} and len(local_ydl.calls) == 1
+
+
+@pytest.mark.parametrize("mode", ["listing", "partial", "retry"])
+def test_local_audio_uses_current_title_and_tags(tmp_path, local_ydl, sample_files, mode):
+    t = target_for(tmp_path, source="@demo", write_audio=True)
+    t.download_dir.mkdir(parents=True)
+    video = t.download_dir / "demo [BVdemo].mp4"
+    shutil.copyfile(sample_files[0], video)
+    video.with_suffix(".info.json").write_text('{"id":"BVdemo","title":"old","tags":["old"]}')
+    local_ydl.feed[0]["title"] = "demo"
+    if mode == "listing":
+        local_ydl.feed[0]["tags"] = ["sample"]
+    state = StateStore(t.state_dir)
+    engine = SyncEngine(state, ydl_factory=local_ydl)
+    t.filters.include_keywords = ["old"]
+    if mode == "retry":
+        state.record_failure(target_id=t.id, platform="youtube", url=local_ydl.feed[0]["url"],
+                             video_id="BVdemo", error="interrupted")
+        result, = engine.retry_failed({t.id: t})
+    else:
+        result = engine.sync_target(t, full=True)
+    assert result.filtered_out == 1 and not result.failed and not video.with_suffix(".m4a").exists()
+    t.filters.include_keywords = ["sample"]
+    assert engine.sync_target(t, full=True).downloaded == 1
+    assert streams(video.with_suffix(".m4a")) == {"audio"} and not local_ydl.calls
 
 
 def test_retry_mixed_tracks_keeps_failure_if_indexing_fails(tmp_path, local_ydl, monkeypatch):
