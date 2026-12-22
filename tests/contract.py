@@ -42,12 +42,17 @@ def generate(root: Path) -> None:
         yt.download_dir.mkdir(parents=True)
         for part in (1, 2):
             vid = f"BV17x411w7KC_p{part}"
-            info = {"id": vid, "aid": 170001, "title": f"分集样本 {part}", "view_count": 42}
+            info = {"id": vid, "aid": 170001, "title": f"分集样本 {part}", "view_count": 42,
+                    "aspect_ratio": 1.78, "has_drm": False, "playable_in_embed": True,
+                    "media_type": "video", "available_at": 1700000000,
+                    "chapters": [{"start_time": 0, "end_time": 1, "title": "开场"}],
+                    "extension": {"opaque": "9007199254740993"}}
             (videos / f"分集 [{vid}].info.json").write_text(json.dumps(info), encoding="utf-8")
         stem = "分集 [BV17x411w7KC_p1]"
         srt = "1\n00:00:00,000 --> 00:00:01,000\n字幕检索样本\n"
         vtt = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nMultilingual track\n"
         (videos / f"{stem}.zh.srt").write_text(srt, encoding="utf-8")
+        (videos / f"{stem}.zh.vtt").write_text(vtt.replace("Multilingual track", "同语异格式"), encoding="utf-8")
         (videos / f"{stem}.en.vtt").write_text(vtt, encoding="utf-8")
         (bili.download_dir / "独立弹幕.danmaku.xml").write_text('<i><d p="1,1,25">弹幕</d></i>', encoding="utf-8")
         # Binary payloads are sentinels for routing and byte preservation, not decoder fixtures.
@@ -104,6 +109,7 @@ def verify(original: Path, restored: Path) -> int:
                 if counts[table] != count:
                     raise ValueError(f"{table}: expected {count} rows, got {counts[table]}")
             for query, suffix in (("字幕检索样本", ".zh.srt"), ("Multilingual", ".en.vtt"),
+                                  ("同语异格式", ".zh.vtt"),
                                   ("字幕检索样本", "仅字幕.en.srt"), ("UP主亲自回复", "comments/1-170002.json"),
                                   ("最新动态", "dynamic.json"), ("专栏正文内容", "article.json")):
                 if not any(hit.local_path.endswith(suffix) for hit in db.search(query)):

@@ -138,7 +138,7 @@ def test_invalid_video_field_preserves_independent_files(sample, tmp_path, metad
             errors = []
             counts = rebuild_target_from_disk(db, bili, errors=errors)
             assert len(errors) == 1 and str(path) in errors[0]
-            assert counts["videos"] == 1 and counts["subtitles"] == 2
+            assert counts["videos"] == 1 and counts["subtitles"] == 3
             assert db.stats()["counts"]["comments"] == counts["comments"] == 28
             for query, suffix in (("字幕检索样本", ".zh.srt"), ("Multilingual", ".en.vtt")):
                 hit, = db.search(query)
