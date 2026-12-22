@@ -1248,7 +1248,7 @@ def index_video_info_file(
 ) -> bool:
     """Index one downloaded video's `.info.json` and sibling media/subtitle/thumbnail files."""
     try:
-        info = json.loads(info_file.read_text(encoding="utf-8", errors="ignore"))
+        info = json.loads(info_file.read_text(encoding="utf-8"))
         if not isinstance(info, dict):
             raise ValueError(f"Metadata must be a JSON object: {info_file.name}")
         if is_playlist(info):
@@ -1347,7 +1347,7 @@ def _index_comment_bundle(
     source_url: str,
     up_uid: int | None,
 ) -> int:
-    bundle = json.loads(comment_file.read_text(encoding="utf-8", errors="ignore"))
+    bundle = json.loads(comment_file.read_text(encoding="utf-8"))
     if not isinstance(bundle, dict):
         return 0
     oid = str(bundle.get("oid") or default_oid or "")
@@ -1432,7 +1432,7 @@ def rebuild_target_from_disk(
             # A malformed comment bundle must not roll back the videos preceding it.
             db._conn.commit()
             try:
-                info = json.loads(info_file.read_text(encoding="utf-8", errors="ignore"))
+                info = json.loads(info_file.read_text(encoding="utf-8"))
                 vid = str(info.get("id") or info.get("display_id") or "")
                 aid = str(info.get("aid") or bv_to_av(vid) or "")
                 attempted_comments.add(comments_file)

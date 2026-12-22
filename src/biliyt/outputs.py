@@ -39,6 +39,7 @@ class Files:
     info: Path | None = None
     thumbnail: bool = False
     subtitles: dict[str, Path] = field(default_factory=dict)
+    subtitle_paths: set[Path] = field(default_factory=set)
 
     def missing(self, media: MediaConfig) -> MediaConfig:
         known = {lang.casefold() for lang in self.subtitles}
@@ -93,6 +94,14 @@ def _filename_id(stem: str, pattern: re.Pattern | None) -> str | None:
     return None
 
 
+def check_empty_owner(path: Path, expected: str, pattern: re.Pattern | None, item_id: str):
+    stem, actual = _split(path)
+    match = pattern and pattern.fullmatch(stem)
+    if actual != expected or not match or match[1] != item_id:
+        label = "元数据" if expected == ".info.json" else "输出"
+        raise RuntimeError(f"无法确认空{label}文件归属，未修改: {path}")
+
+
 class ProtectOutputsPP(PostProcessor):
     """Check the actual output paths before yt-dlp writes or converts files."""
 
@@ -139,7 +148,15 @@ class ProtectOutputsPP(PostProcessor):
         ext = info.get("ext")
         home = self.target.download_dir
         audio_only = media.write_audio and not media.write_video
-        temp = None if audio_only else prepare(info, "temp")
+        temp = prepare(info, "temp")
+        if audio_only:
+            scratch = Path(self.get_param("paths")["home"]).resolve()
+            if scratch.parent != (self.target.temp_dir or home).resolve() or scratch == home.resolve():
+                raise RuntimeError("音频下载需要独立临时目录")
+            for source in (prepare(info), temp):
+                if self._status(Path(source), scratch):
+                    raise RuntimeError(f"临时源文件已存在，未修改: {source}")
+            temp = None
         pattern = _id_pattern(self.target.filename_template)
         empty = {}
         checked = set()
@@ -179,16 +196,10 @@ class ProtectOutputsPP(PostProcessor):
                     if status.st_size:
                         if base == final:
                             return path
-                        if kind:
-                            raise RuntimeError(f"临时文件非空，未修改: {path}")
-                        continue
+                        raise RuntimeError(f"临时文件非空，未修改: {path}")
                     if fmt not in formats:
                         continue
-                    stem, actual = _split(path)
-                    match = pattern and pattern.fullmatch(stem)
-                    if actual != expected or not match or match[1] != item_id:
-                        label = "元数据" if kind == "infojson" else "输出"
-                        raise RuntimeError(f"无法确认空{label}文件归属，未修改: {path}")
+                    check_empty_owner(path, expected, pattern, item_id)
                     pending[path] = status
             empty.update(pending)
             return None
@@ -204,6 +215,7 @@ class ProtectOutputsPP(PostProcessor):
             if saved:
                 info["__biliyt_saved_media"] = str(saved)
 
+        saved_sidecars = []
         # Preserve thumbnail URLs in info.json. Restore the option for each
         # playlist entry so skipping one cover does not suppress later ones.
         if self._write_thumbnail is None:
@@ -213,9 +225,10 @@ class ProtectOutputsPP(PostProcessor):
             formats = {t.get("ext") or determine_ext(t["url"], "jpg") for t in thumbs}
             if formats and media.convert_thumbnail != "none":
                 formats.add(media.convert_thumbnail)
-            self._downloader.params["writethumbnail"] = not (
-                formats and check("thumbnail", formats, alternatives={f[1:] for f in IMAGES})
-            )
+            saved = formats and check("thumbnail", formats, alternatives={f[1:] for f in IMAGES})
+            self._downloader.params["writethumbnail"] = not saved
+            if saved:
+                saved_sidecars.append(str(saved))
         if self.get_param("writesubtitles") or self.get_param("writeautomaticsub"):
             tracks = dict(info.get("requested_subtitles") or {})
             for lang, track in list(tracks.items()):
@@ -225,10 +238,12 @@ class ProtectOutputsPP(PostProcessor):
                     if track["ext"] in {"ttml", "dfxp", "tt"}:
                         formats.add("srt")
                 alternatives = {f[1:] for f in SUBS} if lang != "danmaku" else set()
-                if check("subtitle", formats, lang, alternatives):
+                if saved := check("subtitle", formats, lang, alternatives):
+                    saved_sidecars.append(str(saved))
                     del tracks[lang]
             info["requested_subtitles"] = tracks
 
+        info["__biliyt_saved_sidecars"] = saved_sidecars
         for path, status in empty.items():
             if path.lstat() != status:
                 raise RuntimeError(f"文件已变化，未修改: {path}")
@@ -243,18 +258,23 @@ class LocalFiles:
         self.playlists: set[str] = set()
         pattern = _id_pattern(target.filename_template)
         self.unmatched = 0
-        groups: dict[tuple[Path, str], dict[str, Path]] = {}
+        groups: dict[tuple[Path, str], list[tuple[str, Path]]] = {}
+        temp = target.temp_dir
+        if temp and target.download_dir not in temp.parents:
+            temp = None
         for path in target.download_dir.rglob("*"):
+            if temp and path.is_relative_to(temp):
+                continue
             if path.relative_to(target.download_dir).parts[0] in {"profile", "articles", "dynamics", "favorites", "comments"}:
                 continue
             if not path.is_file() or not path.stat().st_size:
                 continue
             stem, kind = _split(path)
             if kind in VIDEO | AUDIO | IMAGES or kind.startswith("sub:") or kind == ".info.json":
-                groups.setdefault((path.parent, stem), {})[kind] = path
+                groups.setdefault((path.parent, stem), []).append((kind, path))
         for (_, stem), paths in groups.items():
             item_id = None
-            if info := paths.get(".info.json"):
+            if info := next((p for k, p in paths if k == ".info.json"), None):
                 try:
                     data = json.loads(info.read_text(encoding="utf-8"))
                     if isinstance(data, dict):
@@ -271,12 +291,12 @@ class LocalFiles:
             if not item_id:
                 item_id = _filename_id(stem, pattern)
             if not item_id:
-                if any(k in VIDEO | AUDIO or k.startswith("sub:") for k in paths):
+                if any(k in VIDEO | AUDIO or k.startswith("sub:") for k, _ in paths):
                     self.unmatched += 1
                 continue
             files = self.files.setdefault(str(item_id), Files())
             files.info = info or files.info
-            for kind, path in paths.items():
+            for kind, path in paths:
                 if kind in VIDEO:
                     files.video = path
                 elif kind in AUDIO:
@@ -285,6 +305,7 @@ class LocalFiles:
                     files.thumbnail = True
                 elif kind.startswith("sub:"):
                     files.subtitles[kind[4:]] = path
+                    files.subtitle_paths.add(path)
         if target.platform == Platform.BILIBILI:
             for key in archived.union(self.files):
                 if match := re.fullmatch(r"(.+)_p(\d+)", key):

@@ -23,6 +23,6 @@ class _CheckedBiliBiliIE(BiliBiliIE):
 
 
 def require_pagelist(ydl: YoutubeDL) -> None:
-    """Replace only this probe's extractor, leaving custom factories alone."""
+    """Replace the Bilibili extractor only on this yt-dlp instance."""
     if isinstance(ydl, YoutubeDL):
         ydl.add_info_extractor(_CheckedBiliBiliIE())

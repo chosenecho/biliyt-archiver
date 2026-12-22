@@ -25,6 +25,12 @@ class ExtractM4APP(FFmpegExtractAudioPP):
 
     def run(self, info):
         final = Path(self._downloader.prepare_filename(info, "subtitle"))
+        paths = self.get_param("paths")
+        scratch = Path(paths["home"]).resolve()
+        source = Path(info["filepath"])
+        if (scratch != Path(paths["temp"]).resolve() or not source.resolve().is_relative_to(scratch)
+                or source.is_symlink() or final.resolve().is_relative_to(scratch)):
+            raise RuntimeError(f"音频源不在独立临时目录，未修改: {source}")
         remove, result = super().run(info)
         result["__finaldir"] = str(final.parent)
         return remove, result

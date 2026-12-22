@@ -403,9 +403,15 @@ class SyncEngine:
         ):
             detail = self._video_detail(target, url)
         if detail:
+            if detail.get("is_live") is not None or detail.get("live_status") is not None:
+                current.pop("is_live", None)
+                current.pop("live_status", None)
             current.update(detail)
             # No tags on the current detail page means old tags are no longer evidence.
             current.setdefault("tags", [])
+        if current.get("is_live") is not None or current.get("live_status") is not None:
+            info.pop("is_live", None)
+            info.pop("live_status", None)
         info.update(current)
         if dates and info.get("upload_date") and info["upload_date"] not in dates:
             return f"发布日期不在范围内 ({info['upload_date']})"
@@ -470,13 +476,21 @@ class SyncEngine:
             with scratch as work:
                 if work:
                     home = options["paths"]["home"]
-                    options = {**options, "paths": {
+                    template = options["outtmpl"]["default"]
+                    # Absolute templates bypass yt-dlp's paths. Only sidecars
+                    # and the final M4A destination use the original template.
+                    options = {**options, "outtmpl": {
+                        "default": Path(template).name,
+                        "subtitle": template, "thumbnail": template, "infojson": template,
+                    }, "paths": {
                         "home": work, "temp": work, "subtitle": home, "thumbnail": home, "infojson": home,
                     }}
                 run_download(options)
 
         def run_download(options: dict[str, Any]) -> None:
             with self._ydl_factory(options) as ydl:
+                if target.platform == Platform.BILIBILI and "p" not in parse_qs(urlsplit(url).query):
+                    require_pagelist(ydl)
                 if hasattr(ydl, "add_post_processor"):
                     if media.write_audio and not media.write_video:
                         ydl.add_post_processor(ExtractM4APP(ydl), when="post_process")
@@ -516,6 +530,11 @@ class SyncEngine:
                 return
             info = data["info_dict"]
             previous = len(outputs)
+            for saved_path in info.get("__biliyt_saved_sidecars", ()):
+                path = Path(saved_path)
+                if not path.is_file() or not path.stat().st_size:
+                    raise RuntimeError(f"已有附属文件缺失或为空: {path}")
+                outputs.add(path)
             source = Path(info["filepath"])
             final = Path(info.get("__finaldir") or source.parent) / source.name
             if info.get("infojson_filename"):
@@ -543,7 +562,7 @@ class SyncEngine:
         if existing and existing.video and media.write_audio:
             from .media import extract_audio
             try:
-                outputs.add(extract_audio(existing.video))
+                outputs.add(extract_audio(existing.video, target, video_id))
             except (OSError, RuntimeError) as exc:
                 return failed(str(exc))
             media = media.model_copy(update={"write_audio": False})
@@ -577,8 +596,8 @@ class SyncEngine:
                         raise RuntimeError(f"归档记录缺少对应媒体文件: {line}")
             if media.write_video and media.write_audio:
                 from .media import extract_audio
-                for video in media_files.values():
-                    extract_audio(video)
+                for key, video in media_files.items():
+                    extract_audio(video, target, key)
         except (OSError, RuntimeError, yt_dlp.utils.YoutubeDLError) as exc:
             completed = [line for line in archive.added if line.partition(" ")[2] in media_files]
             if completed:
@@ -630,7 +649,7 @@ class SyncEngine:
         if not paths and video_id and target.download_dir.is_dir():
             for path in sorted(target.download_dir.rglob("*.info.json")):
                 try:
-                    data = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
+                    data = json.loads(path.read_text(encoding="utf-8"))
                     item_id = str(data.get("id") or "")
                 except (OSError, ValueError, AttributeError):
                     continue
@@ -841,7 +860,7 @@ class SyncEngine:
             with self._db_lock, ArchiveDB(self.state.state_dir / "biliyt.db") as db:
                 if files.info:
                     index_video_info_file(db, target, files.info)
-                for path in files.subtitles.values():
+                for path in sorted(files.subtitle_paths):
                     if path.suffix.lower() in {".srt", ".vtt"} and not index_subtitle_file(db, target, path):
                         raise OSError(f"无法恢复字幕索引: {path.name}")
             self.state.append_archive_entries(target.id, [f"bilibili {key}"])

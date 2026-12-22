@@ -5,14 +5,70 @@ from dataclasses import replace
 import pytest
 from test_media import local_ydl as local_ydl
 from test_media import sample_files as sample_files
-from test_media import target_for
+from test_media import streams, target_for
 
 from biliyt.downloader import SyncEngine
 from biliyt.options import build_download_opts
-from biliyt.outputs import ProtectOutputsPP
+from biliyt.outputs import LocalFiles, ProtectOutputsPP
 from biliyt.state import StateStore
 
 STEM = "2026-01-01 - demo [BVdemo]"
+
+
+def test_incremental_absolute_audio_template_preserves_video(tmp_path, local_ydl, sample_files):
+    local_ydl.combined_only = True
+    target = target_for(tmp_path, write_audio=True)
+    root = target.download_dir
+    root.mkdir(parents=True)
+    target = replace(target, filename_template=str(root / target.filename_template))
+    video = root / (STEM + ".mp4")
+    video.write_bytes(sample_files[0].read_bytes())
+    original = video.read_bytes(), video.stat().st_mtime_ns
+    state = StateStore(target.state_dir)
+    result = SyncEngine(state, ydl_factory=local_ydl).sync_target(target)
+    assert (video.read_bytes(), video.stat().st_mtime_ns) == original
+    assert result.downloaded == 1 and not result.failed, result.errors
+    assert streams(video.with_suffix(".m4a")) == {"audio"}
+    assert state.read_archive_video_ids(target.id) == {"BVdemo"}
+
+
+@pytest.mark.parametrize("nested", [True, False])
+def test_nonempty_temp_video_is_never_archived(tmp_path, local_ydl, nested):
+    target = target_for(tmp_path, write_video=True, embed_metadata=False, embed_chapters=False)
+    temp = (target.download_dir if nested else tmp_path) / "scratch"
+    temp.mkdir(parents=True)
+    target = replace(target, temp_dir=temp)
+    source = temp / (STEM + ".mp4")
+    source.write_bytes(b"garbage")
+    state = StateStore(target.state_dir)
+    result = SyncEngine(state, ydl_factory=local_ydl).sync_target(target, full=True)
+    assert result.failed == 1 and not result.downloaded
+    assert source.read_bytes() == b"garbage"
+    assert not (target.download_dir / source.name).exists()
+    assert not state.read_archive_video_ids(target.id)
+
+
+def test_unidentified_empty_audio_blocks_local_extraction(tmp_path, local_ydl, sample_files):
+    target = replace(target_for(tmp_path, write_video=True, write_audio=True),
+                     filename_template="%(title)s.%(ext)s")
+    target.download_dir.mkdir(parents=True)
+    video = target.download_dir / "demo.mp4"
+    video.write_bytes(sample_files[0].read_bytes())
+    audio = video.with_suffix(".m4a")
+    audio.touch()
+    state = StateStore(target.state_dir)
+    result = SyncEngine(state, ydl_factory=local_ydl).sync_target(target)
+    assert result.failed == 1 and state.load_failed()
+    assert video.read_bytes() == sample_files[0].read_bytes() and audio.read_bytes() == b""
+
+
+def test_local_files_keeps_each_subtitle_format(tmp_path):
+    target = target_for(tmp_path)
+    target.download_dir.mkdir(parents=True)
+    paths = {target.download_dir / (STEM + suffix) for suffix in (".zh.srt", ".zh.vtt")}
+    for path in paths:
+        path.write_bytes(b"saved")
+    assert LocalFiles(target, set()).files["BVdemo"].subtitle_paths == paths
 
 
 @pytest.mark.parametrize("conflict", [True, False])

@@ -511,6 +511,60 @@ def test_local_audio_uses_current_title_and_tags(tmp_path, local_ydl, sample_fil
     assert streams(video.with_suffix(".m4a")) == {"audio"} and not local_ydl.calls
 
 
+@pytest.mark.parametrize("kind", ["subtitle", "cover", "mixed"])
+def test_incremental_recovers_saved_sidecars(tmp_path, local_ydl, kind):
+    t = target_for(tmp_path, write_subtitles=kind != "cover", write_thumbnail=kind == "cover",
+                   write_danmaku=kind == "mixed", subtitle_langs=["zh"])
+    t.download_dir.mkdir(parents=True)
+    stem = t.download_dir / "2026-01-01 - demo [BVdemo]"
+    if kind == "cover":
+        stem.with_suffix(".jpg").write_bytes(b"old cover")
+    else:
+        stem.with_suffix(".zh.srt").write_bytes(b"1\n00:00:00,000 --> 00:00:01,000\nOriginal\n")
+    if kind == "mixed":
+        stem.with_suffix(".danmaku.xml").write_bytes(b"<i/>")
+    saved = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in t.download_dir.iterdir()}
+    state = StateStore(t.state_dir)
+    engine = SyncEngine(state, ydl_factory=local_ydl)
+    result = engine.sync_target(t)
+    assert result.downloaded == 1, result.errors
+    assert state.read_archive_video_ids(t.id) == {"BVdemo"}
+    if kind != "cover":
+        with ArchiveDB(t.state_dir / "biliyt.db") as db:
+            assert [h.local_path for h in db.search("Original")] == [stem.with_suffix(".zh.srt").name]
+    assert engine.sync_target(t).already_archived == 1 and len(local_ydl.calls) == 1
+    assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in t.download_dir.iterdir()} == saved
+
+
+def test_retry_indexes_every_format_of_same_language(tmp_path, local_ydl):
+    t = target_for(tmp_path, write_subtitles=True, subtitle_langs=["zh"], write_danmaku=True)
+    t.download_dir.mkdir(parents=True)
+    stem = t.download_dir / "demo [BVdemo]"
+    stem.with_suffix(".danmaku.xml").write_bytes(b"<i/>")
+    stem.with_suffix(".zh.srt").write_bytes(b"1\n00:00:00,000 --> 00:00:01,000\nOriginal\n")
+    stem.with_suffix(".zh.vtt").write_bytes(b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nAlternate\n")
+    state = StateStore(t.state_dir)
+    state.record_failure(target_id=t.id, platform="bilibili", url=local_ydl.feed[0]["url"],
+                         video_id="BVdemo", error="Invalid data found")
+    result, = SyncEngine(state, ydl_factory=local_ydl).retry_failed({t.id: t})
+    assert not result.failed and not state.load_failed() and not local_ydl.calls
+    with ArchiveDB(t.state_dir / "biliyt.db") as db:
+        for word, ext in (("Original", ".zh.srt"), ("Alternate", ".zh.vtt")):
+            assert [h.local_path for h in db.search(word)] == [stem.with_suffix(ext).name]
+
+
+def test_local_audio_ignores_stale_live_flag(tmp_path, local_ydl, sample_files):
+    t = target_for(tmp_path, source="@demo", write_audio=True)
+    t.download_dir.mkdir(parents=True)
+    video = t.download_dir / "demo [BVdemo].mp4"
+    shutil.copyfile(sample_files[0], video)
+    video.with_suffix(".info.json").write_bytes(b'{"id":"BVdemo","is_live":true}')
+    local_ydl.feed[0]["live_status"] = "was_live"
+    result = SyncEngine(StateStore(t.state_dir), ydl_factory=local_ydl).sync_target(t, full=True)
+    assert result.downloaded == 1 and not local_ydl.calls
+    assert streams(video.with_suffix(".m4a")) == {"audio"}
+
+
 def test_retry_mixed_tracks_keeps_failure_if_indexing_fails(tmp_path, local_ydl, monkeypatch):
     t = target_for(tmp_path, write_subtitles=True, write_danmaku=True)
     local_ydl.languages = ("zh-Hans",)

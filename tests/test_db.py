@@ -65,6 +65,31 @@ def test_rebuild_skips_unbindable_metadata_only(tmp_path: Path, bad_field: dict)
         assert hit.item_id == hit.local_path == "B.zh.srt" and not hit.source_url
 
 
+def test_rebuild_rejects_invalid_utf8_before_id_collision(tmp_path: Path) -> None:
+    cfg = AppConfig(targets=[TargetConfig(id="demo", source="42")])
+    target = resolve_target(cfg, cfg.targets[0], tmp_path)
+    root = target.download_dir
+    root.mkdir(parents=True)
+    (root / "A.info.json").write_bytes(b'{"id":"AB","title":"original"}')
+    (root / "B.info.json").write_bytes(b'{"id":"A\xffB","title":"corrupt"}')
+    (root / "B.zh.srt").write_text("独立字幕", encoding="utf-8")
+    (root / "C.info.json").write_bytes(b'{"id":"C","title":"later"}')
+    (root / "C.comments.json").write_bytes(
+        b'{"oid":"4\xff2","top":[{"rpid":1,"content":{"message":"corrupt"}}]}'
+    )
+    errors = []
+    with ArchiveDB(target.state_dir / "biliyt.db") as db:
+        counts = rebuild_target_from_disk(db, target, errors=errors)
+        assert counts["videos"] == 2 and counts["subtitles"] == 1 and counts["comments"] == 0
+        assert len(errors) == 2 and "B.info.json" in errors[0] and "C.comments.json" in errors[1]
+        hit, = db.search("original")
+        assert hit.item_id == "AB" and hit.local_path == "A.info.json"
+        assert [h.item_id for h in db.search("later")] == ["C"]
+        assert not db.search("corrupt")
+        hit, = db.search("独立字幕")
+        assert hit.item_id == hit.local_path == "B.zh.srt" and not hit.source_url
+
+
 def test_rebuild_rolls_back_only_failed_file(tmp_path: Path, monkeypatch) -> None:
     cfg = AppConfig(targets=[TargetConfig(id="demo", source="42")])
     target = resolve_target(cfg, cfg.targets[0], tmp_path)

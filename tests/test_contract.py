@@ -89,11 +89,15 @@ def test_retry_restores_mixed_sidecars_without_rewriting_originals(sample, tmp_p
     assert {p: p.read_bytes() for p in stem.parent.iterdir()} == originals
 
 
-def test_invalid_video_field_preserves_independent_files(sample, tmp_path):
+@pytest.mark.parametrize("metadata", [
+    b'{"id":"BVdemo","duration":{"seconds":12}}',
+    b'{"id":"BV\xffdemo"}',
+])
+def test_invalid_video_field_preserves_independent_files(sample, tmp_path, metadata):
     bili, _ = targets(sample, tmp_path)
     root = bili.download_dir
     path = next(root.glob("videos/*_p1*.info.json"))
-    path.write_bytes(b'{"id":"BVdemo","duration":{"seconds":12}}')
+    path.write_bytes(metadata)
     originals = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
     with ArchiveDB(tmp_path / "rebuild.db") as db:
         for _ in range(2):
