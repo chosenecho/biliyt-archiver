@@ -123,8 +123,9 @@ class ProtectOutputsPP(PostProcessor):
             raise RuntimeError(f"输出路径不是普通文件，未修改: {path}")
         return status
 
-    def _check_metadata(self, path, root, item_id):
-        status = self._status(path, root)
+    @classmethod
+    def _check_metadata(cls, path, root, item_id):
+        status = cls._status(path, root)
         if status and status.st_size:
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
@@ -160,6 +161,7 @@ class ProtectOutputsPP(PostProcessor):
         pattern = _id_pattern(self.target.filename_template)
         empty = {}
         checked = set()
+        saved_sidecars = []
 
         def check(kind, formats, lang=None, alternatives=()) -> Path | None:
             # Check both paths yt-dlp may reuse, including the converter's output.
@@ -171,6 +173,7 @@ class ProtectOutputsPP(PostProcessor):
                 bases.append((temp, self.target.temp_dir or home))
             pending = {}
             for base, root in bases:
+                saved_subtitle = None
                 metadata = Path(base if kind == "infojson" else replace_extension(base, "info.json", ext))
                 if metadata not in checked:
                     self._check_metadata(metadata, root, item_id)
@@ -194,13 +197,20 @@ class ProtectOutputsPP(PostProcessor):
                         # language suffix. Never convert another item's file.
                         self._check_metadata(path.with_suffix(".info.json"), root, item_id)
                     if status.st_size:
-                        if base == final:
+                        if base != final:
+                            raise RuntimeError(f"临时文件非空，未修改: {path}")
+                        if lang is None:
                             return path
-                        raise RuntimeError(f"临时文件非空，未修改: {path}")
+                        # Recovery must index every existing format for this language.
+                        saved_sidecars.append(str(path))
+                        saved_subtitle = path
+                        continue
                     if fmt not in formats:
                         continue
                     check_empty_owner(path, expected, pattern, item_id)
                     pending[path] = status
+                if saved_subtitle:
+                    return saved_subtitle
             empty.update(pending)
             return None
 
@@ -215,7 +225,6 @@ class ProtectOutputsPP(PostProcessor):
             if saved:
                 info["__biliyt_saved_media"] = str(saved)
 
-        saved_sidecars = []
         # Preserve thumbnail URLs in info.json. Restore the option for each
         # playlist entry so skipping one cover does not suppress later ones.
         if self._write_thumbnail is None:
@@ -238,8 +247,7 @@ class ProtectOutputsPP(PostProcessor):
                     if track["ext"] in {"ttml", "dfxp", "tt"}:
                         formats.add("srt")
                 alternatives = {f[1:] for f in SUBS} if lang != "danmaku" else set()
-                if saved := check("subtitle", formats, lang, alternatives):
-                    saved_sidecars.append(str(saved))
+                if check("subtitle", formats, lang, alternatives):
                     del tracks[lang]
             info["requested_subtitles"] = tracks
 
@@ -251,6 +259,11 @@ class ProtectOutputsPP(PostProcessor):
         return [], info
 
 
+def is_temporary(target: ResolvedTarget, path: Path) -> bool:
+    temp = target.temp_dir
+    return temp is not None and target.download_dir in temp.parents and path.is_relative_to(temp)
+
+
 class LocalFiles:
     def __init__(self, target: ResolvedTarget, archived: set[str]):
         self.files: dict[str, Files] = {}
@@ -259,11 +272,8 @@ class LocalFiles:
         pattern = _id_pattern(target.filename_template)
         self.unmatched = 0
         groups: dict[tuple[Path, str], list[tuple[str, Path]]] = {}
-        temp = target.temp_dir
-        if temp and target.download_dir not in temp.parents:
-            temp = None
         for path in target.download_dir.rglob("*"):
-            if temp and path.is_relative_to(temp):
+            if is_temporary(target, path):
                 continue
             if path.relative_to(target.download_dir).parts[0] in {"profile", "articles", "dynamics", "favorites", "comments"}:
                 continue

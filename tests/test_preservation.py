@@ -62,6 +62,34 @@ def test_unidentified_empty_audio_blocks_local_extraction(tmp_path, local_ydl, s
     assert video.read_bytes() == sample_files[0].read_bytes() and audio.read_bytes() == b""
 
 
+@pytest.mark.parametrize("metadata", ["{", '{"id":"BVdemo","_type":"playlist"}', '{"id":"BVother"}'])
+def test_audio_repair_preserves_conflicting_metadata(tmp_path, local_ydl, sample_files, metadata):
+    target = target_for(tmp_path, source="@demo", write_video=True, write_audio=True)
+    target.download_dir.mkdir(parents=True)
+    video = target.download_dir / (STEM + ".mp4")
+    video.write_bytes(sample_files[0].read_bytes())
+    audio = video.with_suffix(".m4a")
+    audio.touch()
+    info = video.with_suffix(".info.json")
+    info.write_text(metadata, encoding="utf-8")
+    originals = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in (video, audio, info)}
+    state = StateStore(target.state_dir)
+    engine = SyncEngine(state, ydl_factory=local_ydl)
+
+    def check_failure(result, attempt):
+        assert result.failed == 1 and not result.downloaded, result.errors
+        assert not state.read_archive_video_ids(target.id)
+        failure, = state.load_failed()
+        assert failure.video_id == "BVdemo" and failure.attempts == attempt
+        assert "元数据归属冲突" in failure.error
+        for path, original in originals.items():
+            assert (path.read_bytes(), path.stat().st_mtime_ns) == original
+
+    check_failure(engine.sync_target(target, full=True), 1)
+    retry, = engine.retry_failed({target.id: target})
+    check_failure(retry, 2)
+
+
 def test_local_files_keeps_each_subtitle_format(tmp_path):
     target = target_for(tmp_path)
     target.download_dir.mkdir(parents=True)

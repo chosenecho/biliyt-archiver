@@ -521,6 +521,7 @@ def test_incremental_recovers_saved_sidecars(tmp_path, local_ydl, kind):
         stem.with_suffix(".jpg").write_bytes(b"old cover")
     else:
         stem.with_suffix(".zh.srt").write_bytes(b"1\n00:00:00,000 --> 00:00:01,000\nOriginal\n")
+        stem.with_suffix(".zh.vtt").write_bytes(b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nAlternate\n")
     if kind == "mixed":
         stem.with_suffix(".danmaku.xml").write_bytes(b"<i/>")
     saved = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in t.download_dir.iterdir()}
@@ -532,8 +533,47 @@ def test_incremental_recovers_saved_sidecars(tmp_path, local_ydl, kind):
     if kind != "cover":
         with ArchiveDB(t.state_dir / "biliyt.db") as db:
             assert [h.local_path for h in db.search("Original")] == [stem.with_suffix(".zh.srt").name]
+            assert [h.local_path for h in db.search("Alternate")] == [stem.with_suffix(".zh.vtt").name]
     assert engine.sync_target(t).already_archived == 1 and len(local_ydl.calls) == 1
     assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in t.download_dir.iterdir()} == saved
+
+
+@pytest.mark.parametrize("source", ["123", "@demo"])
+@pytest.mark.parametrize("option,suffix", [
+    ("video", ".mp4"), ("audio", ".m4a"), ("thumbnail", ".jpg"),
+    ("subtitles", ".zh.srt"), ("info_json", ".info.json"),
+])
+def test_retry_restores_independent_file(tmp_path, local_ydl, source, option, suffix):
+    t = target_for(tmp_path, source=source, subtitle_langs=["zh"], **{"write_" + option: True})
+    t.download_dir.mkdir(parents=True)
+    path = t.download_dir / ("demo [BVdemo]" + suffix)
+    path.write_bytes(b'{"id":"BVdemo","title":"Recovered"}' if option == "info_json"
+                     else b"1\n00:00:00,000 --> 00:00:01,000\nRecovered\n")
+    saved = path.read_bytes(), path.stat().st_mtime_ns
+    state = StateStore(t.state_dir)
+    state.record_failure(target_id=t.id, platform=t.platform.value, url=local_ydl.feed[0]["url"],
+                         video_id="BVdemo", error="interrupted")
+    engine = SyncEngine(state, ydl_factory=local_ydl)
+    result, = engine.retry_failed({t.id: t})
+    assert not result.failed and not result.downloaded and not state.load_failed()
+    assert state.read_archive_entries(t.id) == {f"{t.platform.value} BVdemo"}
+    if option in {"subtitles", "info_json"}:
+        with ArchiveDB(t.state_dir / "biliyt.db") as db:
+            assert db.search("Recovered")
+    assert engine.sync_target(t).already_archived == 1 and not local_ydl.calls
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == saved
+
+
+@pytest.mark.parametrize("options", [{}, {"write_subtitles": True, "subtitle_langs": ["fr"]}])
+def test_retry_does_not_restore_unselected_files(tmp_path, local_ydl, options):
+    t = target_for(tmp_path, **options)
+    t.download_dir.mkdir(parents=True)
+    (t.download_dir / "demo [BVdemo].zh.srt").write_bytes(b"unselected")
+    state = StateStore(t.state_dir)
+    state.record_failure(target_id=t.id, platform="bilibili", url=local_ydl.feed[0]["url"],
+                         video_id="BVdemo", error="interrupted")
+    result, = SyncEngine(state, ydl_factory=local_ydl).retry_failed({t.id: t})
+    assert not result.failed and not state.read_archive_entries(t.id)
 
 
 def test_retry_indexes_every_format_of_same_language(tmp_path, local_ydl):

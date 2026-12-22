@@ -15,6 +15,7 @@ def extract_audio(video: Path, target: ResolvedTarget, video_id: str) -> Path:
         if status.st_size:
             return destination
         check_empty_owner(destination, ".m4a", _id_pattern(target.filename_template), video_id)
+    ProtectOutputsPP._check_metadata(video.with_suffix(".info.json"), target.download_dir, video_id)
     with TemporaryDirectory(dir=video.parent) as tmp:
         audio = Path(tmp) / "audio.m4a"
         args = ["ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(video), "-map", "0:a:0", "-vn"]

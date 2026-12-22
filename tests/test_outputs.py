@@ -9,8 +9,25 @@ from test_downloader import _FakeYDL
 from test_media import target_for
 
 from biliyt.downloader import SyncEngine
-from biliyt.outputs import LocalFiles
+from biliyt.outputs import LocalFiles, ProtectOutputsPP
 from biliyt.state import StateStore
+
+
+def test_recovery_keeps_all_finished_subtitle_formats(tmp_path):
+    target = target_for(tmp_path, write_subtitles=True)
+    base = target.download_dir / "demo [BVdemo].mp4"
+    base.parent.mkdir(parents=True)
+    saved = [base.with_suffix(f".en.{fmt}") for fmt in ("srt", "vtt", "ass")]
+    for path in saved:
+        path.write_bytes(b"original")
+    base.with_suffix(".en.ttml").touch()
+    pp = ProtectOutputsPP(target, "BVdemo")
+    with yt_dlp.YoutubeDL({"writesubtitles": True, "outtmpl": str(base)}, auto_init=False) as ydl:
+        pp.set_downloader(ydl)
+        _, info = pp.run({"id": "BVdemo", "ext": "mp4", "requested_subtitles": {"en": {"ext": "vtt"}}})
+    assert info["requested_subtitles"] == {}
+    assert sorted(info["__biliyt_saved_sidecars"]) == sorted(map(str, saved))
+    assert all(path.read_bytes() == b"original" for path in saved)
 
 
 def test_playlist_metadata_does_not_identify_sibling_files(tmp_path):

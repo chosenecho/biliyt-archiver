@@ -16,6 +16,7 @@ from typing import Any
 from .bilibili.identifiers import bv_to_av
 from .bilibili.render import format_unix_date, format_unix_ts
 from .config import ResolvedTarget
+from .outputs import is_temporary
 from .platform import Platform, extract_bilibili_uid, is_playlist
 
 SCHEMA_VERSION = 2
@@ -1378,13 +1379,16 @@ def rebuild_target_from_disk(
 
     up_uid = extract_bilibili_uid(target.source)
 
+    def archive_files(directory: Path, pattern: str) -> list[Path]:
+        return sorted(p for p in directory.glob(pattern) if not is_temporary(target, p))
+
     def _record_err(ctx: Path | str, exc: Exception) -> None:
         if errors is not None:
             errors.append(f"{ctx}: {exc}")
 
     # 1. Profile
     profile_json = root / "profile" / "profile.json"
-    if profile_json.is_file():
+    if not is_temporary(target, profile_json) and profile_json.is_file():
         try:
             payload = json.loads(profile_json.read_text(encoding="utf-8"))
             collections = payload.get("collections")
@@ -1412,7 +1416,7 @@ def rebuild_target_from_disk(
     subtitle_results: dict[Path, bool] = {}
     attempted_comments: set[Path] = set()
     with db._conn:
-        for i, info_file in enumerate(sorted(root.rglob("*.info.json"))):
+        for i, info_file in enumerate(archive_files(root, "**/*.info.json")):
             if i and i % 128 == 0:
                 db._conn.commit()
             if not db._conn.in_transaction:
@@ -1453,7 +1457,7 @@ def rebuild_target_from_disk(
     # 3. Dynamics & comments
     dyn_root = root / "dynamics"
     if dyn_root.is_dir():
-        for dyn_file in sorted(dyn_root.glob("*/dynamic.json")):
+        for dyn_file in archive_files(dyn_root, "*/dynamic.json"):
             source_file = dyn_file
             try:
                 item = json.loads(dyn_file.read_text(encoding="utf-8"))
@@ -1463,7 +1467,7 @@ def rebuild_target_from_disk(
                 img_dir = dyn_file.parent / "images"
                 images = (
                     [_rel_posix(p, root) for p in sorted(img_dir.iterdir()) if p.is_file()]
-                    if img_dir.is_dir()
+                    if not is_temporary(target, img_dir) and img_dir.is_dir()
                     else []
                 )
                 db.upsert_dynamic(
@@ -1498,7 +1502,7 @@ def rebuild_target_from_disk(
     # 4. Articles & comments
     art_root = root / "articles"
     if art_root.is_dir():
-        for art_file in sorted(art_root.glob("*/article.json")):
+        for art_file in archive_files(art_root, "*/article.json"):
             source_file = art_file
             try:
                 payload = json.loads(art_file.read_text(encoding="utf-8"))
@@ -1509,7 +1513,7 @@ def rebuild_target_from_disk(
                 img_dir = art_file.parent / "images"
                 images = (
                     [_rel_posix(p, root) for p in sorted(img_dir.iterdir()) if p.is_file()]
-                    if img_dir.is_dir()
+                    if not is_temporary(target, img_dir) and img_dir.is_dir()
                     else []
                 )
                 db.upsert_article(
@@ -1539,7 +1543,7 @@ def rebuild_target_from_disk(
                 _record_err(source_file, exc)
 
     # Subtitles and comment bundles can exist without any carrier metadata.
-    for path in sorted(root.rglob("*")):
+    for path in archive_files(root, "**/*"):
         if path.suffix.lower() in {".srt", ".vtt"}:
             if path not in subtitle_results:
                 # No successfully indexed carrier. Never reopen rejected metadata.
@@ -1570,7 +1574,7 @@ def rebuild_target_from_disk(
     # 5. Favorites
     fav_root = root / "favorites"
     if fav_root.is_dir():
-        for fav_file in sorted(fav_root.glob("fav_*.json")):
+        for fav_file in archive_files(fav_root, "fav_*.json"):
             try:
                 payload = json.loads(fav_file.read_text(encoding="utf-8"))
                 db.upsert_favorite_folder(

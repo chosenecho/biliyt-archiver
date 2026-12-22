@@ -22,7 +22,7 @@ from yt_dlp.postprocessor.ffmpeg import FFmpegSubtitlesConvertorPP
 from .bilibili.archiver import BilibiliArchiver, ExtendedProbeSummary
 from .config import ResolvedTarget
 from .options import ExtractM4APP, build_daterange, build_download_opts, build_probe_opts, evaluate_video_filters
-from .outputs import SUBS, Files, LocalFiles, ProtectOutputsPP, requested
+from .outputs import SUBS, Files, LocalFiles, ProtectOutputsPP, is_temporary, requested
 from .parts import require_pagelist
 from .platform import Platform, is_playlist
 from .state import RunReport, StateStore, TargetRunSummary
@@ -648,6 +648,8 @@ class SyncEngine:
         paths = [p for p in (info_files or []) if p.is_file()]
         if not paths and video_id and target.download_dir.is_dir():
             for path in sorted(target.download_dir.rglob("*.info.json")):
+                if is_temporary(target, path):
+                    continue
                 try:
                     data = json.loads(path.read_text(encoding="utf-8"))
                     item_id = str(data.get("id") or "")
@@ -842,28 +844,37 @@ class SyncEngine:
 
         return summary
 
-    def _recover_mixed_tracks(self, target: ResolvedTarget, video_id: str | None, local: LocalFiles) -> None:
-        """Older versions could leave both tracks on disk before recording progress."""
-        if not (video_id and target.platform == Platform.BILIBILI
-                and target.media.write_danmaku and target.media.write_subtitles):
+    def _recover_existing(self, target: ResolvedTarget, item: _PlannedEntry, local: LocalFiles) -> None:
+        """Restore progress only after indexing completed files from the retry scan."""
+        if not item.video_id or item.status == "filtered" or not requested(target.media, target.platform):
             return
         from .db import ArchiveDB, index_subtitle_file, index_video_info_file
 
-        for key, _ in local.candidates(video_id, None):
+        for key, _ in local.candidates(item.video_id, None):
             files = local.files.get(key)
-            if not files or "danmaku" not in files.subtitles or len(files.subtitles) < 2:
+            if not files:
                 continue
-            # A filtered video or other missing output must not be marked complete.
             missing = files.missing(target.media)
-            if missing.write_video or missing.write_audio or missing.write_info_json or missing.write_thumbnail:
+            # A clean retry may find no further languages on the platform.
+            if missing.write_subtitles:
+                languages = files.subtitles.keys() - {"danmaku"}
+                if not yt_dlp.utils.orderedSet_from_options(
+                    target.media.subtitle_langs, {"all": languages}, use_regex=True,
+                ):
+                    continue
+                missing.write_subtitles = False
+            if requested(missing, target.platform):
                 continue
-            with self._db_lock, ArchiveDB(self.state.state_dir / "biliyt.db") as db:
-                if files.info:
-                    index_video_info_file(db, target, files.info)
-                for path in sorted(files.subtitle_paths):
-                    if path.suffix.lower() in {".srt", ".vtt"} and not index_subtitle_file(db, target, path):
-                        raise OSError(f"无法恢复字幕索引: {path.name}")
-            self.state.append_archive_entries(target.id, [f"bilibili {key}"])
+            info = files.info if target.media.write_info_json else None
+            subs = sorted(p for p in files.subtitle_paths if p.suffix.lower() in {".srt", ".vtt"})
+            if info or (target.media.write_subtitles and subs):
+                with self._db_lock, ArchiveDB(self.state.state_dir / "biliyt.db") as db:
+                    if info and not index_video_info_file(db, target, info):
+                        raise OSError(f"无法恢复元数据索引: {info.name}")
+                    for path in subs:
+                        if not index_subtitle_file(db, target, path):
+                            raise OSError(f"无法恢复字幕索引: {path.name}")
+            self.state.append_archive_entries(target.id, [f"{target.platform.value} {key}"])
 
     def retry_failed(
         self,
@@ -916,11 +927,9 @@ class SyncEngine:
                         outcome, detail = "filtered", "已齐全或未选择"
                     else:
                         outcome, detail = self._sync_item(target, item)
-                    # Other requested languages may be unavailable even when both
-                    # original tracks are on disk. Restore them after a clean retry.
                     if outcome != "failed":
                         try:
-                            self._recover_mixed_tracks(target, item.video_id, local)
+                            self._recover_existing(target, item, local)
                         except Exception as exc:
                             outcome, detail = "failed", f"已有文件恢复失败: {exc}"
                             self.state.record_failure(

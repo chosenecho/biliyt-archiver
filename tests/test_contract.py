@@ -67,14 +67,17 @@ def test_file_only_round_trip(sample, tmp_path):
         generate(sample)
 
 
-def test_retry_restores_mixed_sidecars_without_rewriting_originals(sample, tmp_path):
+@pytest.mark.parametrize("mixed", [False, True])
+def test_retry_restores_sidecars_without_rewriting_originals(sample, tmp_path, mixed):
     bili, _ = targets(sample, tmp_path)
     vid = "BV17x411w7KC_p1"
     stem = bili.download_dir / "videos" / f"分集 [{vid}]"
-    Path(f"{stem}.danmaku.xml").write_bytes(b"<i/>")
+    if mixed:
+        Path(f"{stem}.danmaku.xml").write_bytes(b"<i/>")
     originals = {p: p.read_bytes() for p in stem.parent.iterdir()}
     bili.media.write_video = bili.media.write_audio = bili.media.write_thumbnail = False
-    bili.media.write_danmaku = bili.media.write_subtitles = True
+    bili.media.write_info_json = bili.media.write_danmaku = mixed
+    bili.media.write_subtitles = True
     bili.media.subtitle_langs = ["zh", "en"]
     state = StateStore(bili.state_dir)
     state.record_failure(target_id=bili.id, platform="bilibili", video_id=vid,
