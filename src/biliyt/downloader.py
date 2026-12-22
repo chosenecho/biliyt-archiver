@@ -21,7 +21,14 @@ from yt_dlp.postprocessor.ffmpeg import FFmpegSubtitlesConvertorPP
 
 from .bilibili.archiver import BilibiliArchiver, ExtendedProbeSummary
 from .config import ResolvedTarget
-from .options import ExtractM4APP, build_daterange, build_download_opts, build_probe_opts, evaluate_video_filters
+from .options import (
+    ExtractM4APP,
+    build_daterange,
+    build_download_opts,
+    build_match_filter,
+    build_probe_opts,
+    evaluate_video_filters,
+)
 from .outputs import SUBS, Files, LocalFiles, ProtectOutputsPP, is_temporary, requested
 from .parts import require_pagelist
 from .platform import Platform, is_playlist
@@ -363,11 +370,16 @@ class SyncEngine:
             # On retry, even a complete part can need index and progress recovery.
             if needs or (item.retry and requested(target.media, target.platform)):
                 url = f"{item.url.split('?')[0]}?p={number}" if number else item.url
-                if files.video and missing.write_audio:
+                if not needs or (files.video and missing.write_audio):
+                    current = detail if not number else None
+                    if number and not needs:
+                        parts = (detail or {}).get("entries") or []
+                        current = parts[number - 1] if number <= len(parts) else None
                     try:
-                        reason = self._audio_filter(target, url, files, None if number else listing, None if number else detail)
+                        reason = self._local_filter(target, url, files, None if number else listing, current,
+                                                    saved_title=item.title if not needs else None)
                     except Exception as exc:
-                        item.plan_error = item.reason = f"{key} 无法核对音频筛选条件: {exc}"
+                        item.plan_error = item.reason = f"{key} 无法核对筛选条件: {exc}"
                         return
                     if reason:
                         skipped.append(f"{key}: {reason}")
@@ -377,9 +389,9 @@ class SyncEngine:
         item.status = "pending" if item.parts else "filtered" if skipped else "archived"
         item.reason = " / ".join(descriptions or skipped) or "已齐全"
 
-    def _audio_filter(self, target: ResolvedTarget, url: str, files: Files,
-                      listing: dict | None, detail: dict | None) -> str | None:
-        # Local extraction bypasses yt-dlp's final match_filter and date check.
+    def _local_filter(self, target: ResolvedTarget, url: str, files: Files,
+                      listing: dict | None, detail: dict | None, *, saved_title: str | None) -> str | None:
+        # Local extraction and complete retries bypass yt-dlp's match_filter.
         filters = target.filters
         dates = build_daterange(filters)
         if not (dates or filters.include_keywords or filters.exclude_keywords or filters.skip_shorts
@@ -393,31 +405,33 @@ class SyncEngine:
                 pass
         if not isinstance(info, dict):
             info = {}
-        # A flat listing can omit tags. Never decide today's keyword match
-        # from an old title or tag list when a fresh lookup is needed.
-        current = {k: v for k, v in (listing or {}).items() if v is not None}
-        if not detail and (
+        def merge(base, fresh):
+            if fresh.get("is_live") is not None or fresh.get("live_status") is not None:
+                base.pop("is_live", None)
+                base.pop("live_status", None)
+            base.update({k: v for k, v in fresh.items() if v is not None})
+
+        # Complete retries can reuse local facts. Extraction needs current tags.
+        restoring = saved_title is not None
+        if restoring:
+            info.setdefault("title", saved_title)
+        current = info.copy() if restoring else {}
+        merge(current, listing or {})
+        merge(current, detail or {})
+        if (restoring or not detail) and (
             not current or (dates and not current.get("upload_date"))
             or (filters.min_views and "view_count" not in current)
             or ((filters.min_duration or filters.max_duration) and "duration" not in current)
-            or ((filters.include_keywords or filters.exclude_keywords) and not {"title", "tags"} <= current.keys())
+            or ((filters.include_keywords or filters.exclude_keywords)
+                and (not current.get("title") or ("tags" not in current and not restoring)))
             or (filters.skip_shorts and target.platform == Platform.YOUTUBE)
         ):
             detail = self._video_detail(target, url)
-        if detail:
-            if detail.get("is_live") is not None or detail.get("live_status") is not None:
-                current.pop("is_live", None)
-                current.pop("live_status", None)
-            current.update(detail)
-            # No tags on the current detail page means old tags are no longer evidence.
+            merge(current, detail)
+        if detail and not restoring:
             current.setdefault("tags", [])
-        if current.get("is_live") is not None or current.get("live_status") is not None:
-            info.pop("is_live", None)
-            info.pop("live_status", None)
-        info.update(current)
-        if dates and info.get("upload_date") and info["upload_date"] not in dates:
-            return f"发布日期不在范围内 ({info['upload_date']})"
-        return evaluate_video_filters(info, filters, target.platform)
+        merge(info, current)
+        return build_match_filter(filters, target.platform)(info)
 
     def _sync_item(self, target: ResolvedTarget, item: ProbeEntry) -> tuple[str, str]:
         if isinstance(item, _PlannedEntry) and item.plan_error:
@@ -434,7 +448,7 @@ class SyncEngine:
             media = files.missing(target.media)
             outcome, detail = self._download_single(
                 replace(target, media=media), url, video_id=key, title=item.title, existing=files,
-                restore=target if item.retry and files.metadata_paths else None,
+                restore=target if item.retry else None,
             )
             if outcome == "failed":
                 errors.append(detail)
@@ -564,7 +578,7 @@ class SyncEngine:
 
         if restore:
             try:
-                existing.validate_owner(restore, video_id)
+                existing.validate_owner(restore, video_id, read_only=not requested(target.media, target.platform))
             except (OSError, RuntimeError) as exc:
                 return failed(str(exc))
         media = target.media
@@ -610,27 +624,28 @@ class SyncEngine:
                     extract_audio(video, target, key)
         except (OSError, RuntimeError, yt_dlp.utils.YoutubeDLError) as exc:
             completed = [line for line in archive.added if line.partition(" ")[2] in media_files]
-            if completed:
+            if completed and not restore:
                 self.state.append_archive_entries(target.id, completed)
             return failed(str(exc))
 
-        if filtered and (restore or not outputs) and not subtitle_failure and not logger.errors:
+        if filtered and not (media_files or sidecar_ids) and not subtitle_failure and not logger.errors:
             return "filtered", filtered[-1]
-
-        # Recover each part independently using both old and newly written files.
-        if restore and not filtered and not subtitle_failure and not logger.errors:
-            if outputs or self._already_saved(restore, existing):
-                try:
-                    self._restore_index(restore, existing, outputs)
-                except Exception as exc:
-                    return failed(f"已有文件恢复失败: {exc}")
-                self.state.append_archive_entries(restore.id, [f"{restore.platform.value} {video_id}"])
-                return ("downloaded", "ok") if outputs else ("archived", "已恢复归档进度")
 
         # Sidecar-only downloads can finish without media progress or an archive event.
         if sidecars_only and outputs and video_id and not archive.added:
             for key in sorted(sidecar_ids or {video_id}):
                 archive.add(f"{target.platform.value} {key}")
+
+        # Recover each part independently using both old and newly written files.
+        if restore and not subtitle_failure and not logger.errors:
+            if outputs or self._already_saved(restore, existing):
+                try:
+                    self._restore_index(restore, existing, outputs)
+                except Exception as exc:
+                    return failed(f"已有文件恢复失败: {exc}")
+                self.state.append_archive_entries(restore.id, archive.added or [f"{restore.platform.value} {video_id}"])
+                return ("downloaded", "ok") if outputs else ("archived", "已恢复归档进度")
+
         if archive.added and (not sidecars_only or outputs):
             self.state.append_archive_entries(target.id, archive.added)
         if outputs:

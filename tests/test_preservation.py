@@ -9,10 +9,39 @@ from test_media import streams, target_for
 
 from biliyt.downloader import SyncEngine
 from biliyt.options import build_download_opts
-from biliyt.outputs import LocalFiles, ProtectOutputsPP
+from biliyt.outputs import Files, LocalFiles, ProtectOutputsPP
 from biliyt.state import StateStore
 
 STEM = "2026-01-01 - demo [BVdemo]"
+
+
+def test_legacy_display_id_only_allows_read_only_recovery(tmp_path):
+    target = target_for(tmp_path, write_video=True)
+    target.download_dir.mkdir(parents=True)
+    info = target.download_dir / (STEM + ".info.json")
+    info.write_bytes(b'{"display_id":"BVdemo"}')
+    files = LocalFiles(target, set()).files["BVdemo"]
+    files.validate_owner(target, "BVdemo", read_only=True)
+    with pytest.raises(RuntimeError, match="元数据归属冲突"):
+        files.validate_owner(target, "BVdemo")
+
+
+@pytest.mark.parametrize(("stem", "metadata"), [
+    ("title BVdemo", '{"display_id":"BVdemo"}'),
+    ("title [BVother]", '{"display_id":"BVdemo"}'),
+    (STEM, '{"display_id":"bvdemo"}'),
+    (STEM, '{"id":"BVother","display_id":"BVdemo"}'),
+    (STEM, '{"id":null,"display_id":"BVdemo"}'),
+    (STEM, '{"_type":"playlist","display_id":"BVdemo"}'),
+    (STEM, '{}'),
+])
+def test_read_only_recovery_rejects_ambiguous_metadata(tmp_path, stem, metadata):
+    target = target_for(tmp_path, write_video=True)
+    target.download_dir.mkdir(parents=True)
+    info = target.download_dir / (stem + ".info.json")
+    info.write_text(metadata, encoding="utf-8")
+    with pytest.raises(RuntimeError, match="元数据归属冲突"):
+        Files(metadata_paths=[info]).validate_owner(target, "BVdemo", read_only=True)
 
 
 def test_incremental_absolute_audio_template_preserves_video(tmp_path, local_ydl, sample_files):

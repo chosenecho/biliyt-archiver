@@ -4,13 +4,18 @@ import json
 from types import SimpleNamespace
 
 import pytest
+import test_media
 from test_media import target_for
 from yt_dlp import YoutubeDL
 from yt_dlp.extractor.bilibili import BiliBiliIE
 from yt_dlp.utils import DownloadError
 
+from biliyt import db
 from biliyt.downloader import SyncEngine
 from biliyt.state import StateStore
+
+parts_ydl = test_media.local_ydl
+sample_files = test_media.sample_files
 
 VIDEO_ID = "BV1xx411c7mD"
 BASE = f"https://www.bilibili.com/video/{VIDEO_ID}"
@@ -97,3 +102,50 @@ def test_whole_video_download_and_retry_require_pagelist(tmp_path, monkeypatch):
     requests.clear()
     assert engine.sync_target(target).already_archived == 1
     assert not requests
+
+
+@pytest.mark.parametrize("raises", [True, False])
+def test_whole_retry_keeps_new_part_pending_on_index_failure(tmp_path, parts_ydl, monkeypatch, raises):
+    target = target_for(tmp_path, write_subtitles=True, subtitle_langs=["zh"])
+    target.download_dir.mkdir(parents=True)
+    p1 = target.download_dir / "demo [BVdemo_p1].zh.srt"
+    p1.write_bytes(b"1\n00:00:00,000 --> 00:00:01,000\nFirstTrack\n")
+    base = parts_ydl.feed[0]["url"]
+
+    class Parts(parts_ydl):
+        def extract_info(self, source, *args, **kwargs):
+            return {"entries": [{"url": f"{base}?p={i}"} for i in (1, 2)]}
+
+        def process_ie_result(self, result, *args, **kwargs):
+            result.update(id="BVdemo_p2", webpage_url=base + "?p=2")
+            return super().process_ie_result(result, *args, **kwargs)
+
+    index = db.index_subtitle_file
+
+    def fail_p2(database, target, path):
+        if "BVdemo_p2" in path.name:
+            if raises:
+                raise OSError("index unavailable")
+            return False
+        return index(database, target, path)
+
+    state = StateStore(target.state_dir)
+    state.record_failure(target_id=target.id, platform="bilibili", url=base, video_id="BVdemo", error="interrupted")
+    engine = SyncEngine(state, ydl_factory=Parts)
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "index_subtitle_file", fail_p2)
+        result, = engine.retry_failed({target.id: target})
+    p2, = target.download_dir.glob("*BVdemo_p2*.zh.srt")
+    assert "独立字幕zh" in p2.read_text(encoding="utf-8")
+    assert result.failed == 1
+    failure, = state.load_failed()
+    assert failure.url == base + "?p=2" and failure.video_id == "BVdemo_p2"
+    assert state.read_archive_video_ids(target.id) == {"BVdemo_p1"}
+    with db.ArchiveDB(target.state_dir / "biliyt.db") as archive:
+        assert archive.search("FirstTrack") and not archive.search("独立字幕zh")
+
+    retry, = engine.retry_failed({target.id: target})
+    assert not retry.failed and not state.load_failed() and len(Parts.calls) == 1
+    assert state.read_archive_video_ids(target.id) == {"BVdemo_p1", "BVdemo_p2"}
+    with db.ArchiveDB(target.state_dir / "biliyt.db") as archive:
+        assert [hit.local_path for hit in archive.search("独立字幕zh")] == [p2.name]

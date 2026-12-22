@@ -42,9 +42,11 @@ class Files:
     subtitle_paths: set[Path] = field(default_factory=set)
     metadata_paths: list[Path] = field(default_factory=list)
 
-    def validate_owner(self, target: ResolvedTarget, key: str) -> None:
+    def validate_owner(self, target: ResolvedTarget, key: str, *, read_only: bool = False) -> None:
+        pattern = _id_pattern(target.filename_template) if read_only else None
         for path in self.metadata_paths:
-            ProtectOutputsPP._check_metadata(path, target.download_dir, key)
+            legacy = read_only and _filename_id(_split(path)[0], pattern) == key
+            ProtectOutputsPP._check_metadata(path, target.download_dir, key, allow_display_id=legacy)
 
     def missing(self, media: MediaConfig) -> MediaConfig:
         known = {lang.casefold() for lang in self.subtitles}
@@ -129,15 +131,19 @@ class ProtectOutputsPP(PostProcessor):
         return status
 
     @classmethod
-    def _check_metadata(cls, path, root, item_id):
+    def _check_metadata(cls, path, root, item_id, *, allow_display_id=False):
         status = cls._status(path, root)
         if status and status.st_size:
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except ValueError:
                 data = None
-            if not isinstance(data, dict) or data.get("id") != item_id or is_playlist(data):
-                raise RuntimeError(f"元数据归属冲突，未修改: {path}")
+            if isinstance(data, dict) and not is_playlist(data):
+                if data.get("id") == item_id:
+                    return
+                if allow_display_id and "id" not in data and data.get("display_id") == item_id:
+                    return
+            raise RuntimeError(f"元数据归属冲突，未修改: {path}")
 
     def run(self, info):
         if self.get_param("simulate"):

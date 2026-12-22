@@ -576,14 +576,16 @@ def test_retry_does_not_restore_unselected_files(tmp_path, local_ydl, options):
     assert not result.failed and not state.read_archive_entries(t.id)
 
 
+@pytest.mark.parametrize("source", ["123", "@demo"])
+@pytest.mark.parametrize("languages", [["zh"], ["zh", "en"]], ids=["complete", "missing-en"])
 @pytest.mark.parametrize("field,value", [("exclude_keywords", ["demo"]), ("date_after", "20260201")])
-def test_filtered_retry_never_marks_missing_language_complete(tmp_path, local_ydl, field, value):
-    t = target_for(tmp_path, write_subtitles=True, subtitle_langs=["zh", "en"])
+def test_filtered_retry_never_marks_complete(tmp_path, local_ydl, source, languages, field, value):
+    t = target_for(tmp_path, source=source, write_subtitles=True, subtitle_langs=languages)
     t.download_dir.mkdir(parents=True)
     stem = t.download_dir / "2026-01-01 - demo [BVdemo]"
     stem.with_suffix(".zh.srt").write_bytes(b"Original")
     state = StateStore(t.state_dir)
-    state.record_failure(target_id=t.id, platform="bilibili", url=local_ydl.feed[0]["url"],
+    state.record_failure(target_id=t.id, platform=t.platform.value, url=local_ydl.feed[0]["url"],
                          video_id="BVdemo", error="interrupted")
     engine = SyncEngine(state, ydl_factory=local_ydl)
     filtered = replace(t, filters=t.filters.model_copy(update={field: value}))
@@ -591,7 +593,9 @@ def test_filtered_retry_never_marks_missing_language_complete(tmp_path, local_yd
     assert result.filtered_out == 1 and not state.read_archive_entries(t.id)
     assert not stem.with_suffix(".en.srt").exists()
     assert engine.sync_target(t).downloaded == 1
-    assert stem.with_suffix(".en.srt").stat().st_size
+    if "en" in languages:
+        assert stem.with_suffix(".en.srt").stat().st_size
+    assert state.read_archive_video_ids(t.id) == {"BVdemo"}
     assert stem.with_suffix(".zh.srt").read_bytes() == b"Original"
 
 
@@ -618,8 +622,11 @@ def test_retry_indexes_existing_and_new_files(tmp_path, local_ydl, old):
         assert any(h.local_path.endswith(".en.srt") for h in db.search("独立字幕en"))
 
 
-def test_retry_recovers_complete_part_when_sibling_fails(tmp_path, local_ydl):
+@pytest.mark.parametrize("excluded", [False, True])
+def test_retry_recovers_complete_part_when_sibling_fails(tmp_path, local_ydl, excluded):
     t = target_for(tmp_path, write_subtitles=True, subtitle_langs=["zh"])
+    if excluded:
+        t.filters.exclude_keywords = ["FirstTrack"]
     t.download_dir.mkdir(parents=True)
     p1 = t.download_dir / "demo [BVdemo_p1].zh.srt"
     p1.write_bytes(b"1\n00:00:00,000 --> 00:00:01,000\nFirstTrack\n")
@@ -627,7 +634,8 @@ def test_retry_recovers_complete_part_when_sibling_fails(tmp_path, local_ydl):
 
     class Parts(local_ydl):
         def extract_info(self, source, *args, **kwargs):
-            return {"entries": [{"url": f"{base}?p={i}"} for i in (1, 2)]}
+            return {"entries": [{"url": base + "?p=1", "title": "FirstTrack"},
+                                {"url": base + "?p=2", "title": "SecondTrack"}]}
 
         def download(self, urls):
             assert urls == [base + "?p=2"]
@@ -639,6 +647,9 @@ def test_retry_recovers_complete_part_when_sibling_fails(tmp_path, local_ydl):
     assert result.failed == 1
     failure, = state.load_failed()
     assert failure.url == base + "?p=2"
+    if excluded:
+        assert not state.read_archive_video_ids(t.id)
+        return
     assert state.read_archive_video_ids(t.id) == {"BVdemo_p1"}
     with ArchiveDB(t.state_dir / "biliyt.db") as db:
         assert [h.local_path for h in db.search("FirstTrack")] == [p1.name]

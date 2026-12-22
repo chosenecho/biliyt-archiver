@@ -67,6 +67,27 @@ def test_file_only_round_trip(sample, tmp_path):
         generate(sample)
 
 
+def test_legacy_metadata_retry_restores_matching_part_without_writing(sample, tmp_path):
+    bili, _ = targets(sample, tmp_path)
+    vid = "BV17x411w7KC_p1"
+    info = bili.download_dir / "videos" / f"分集 [{vid}].info.json"
+    info.write_text(json.dumps({"display_id": vid, "title": "LegacyTitle"}), encoding="utf-8")
+    original = info.read_bytes(), info.stat().st_mtime_ns
+    bili.media.write_video = bili.media.write_audio = bili.media.write_thumbnail = False
+    bili.media.write_danmaku = bili.media.write_subtitles = False
+    bili.media.write_info_json = True
+    state = StateStore(bili.state_dir)
+    state.record_failure(target_id=bili.id, platform="bilibili", video_id=vid,
+                         url="https://www.bilibili.com/video/BV17x411w7KC?p=1", error="interrupted")
+    engine = SyncEngine(state, ydl_factory=lambda _: pytest.fail("unexpected download"))
+    result, = engine.retry_failed({bili.id: bili})
+    assert not result.failed and not state.load_failed()
+    assert state.read_archive_video_ids(bili.id) == {vid}
+    with ArchiveDB(bili.state_dir / "biliyt.db") as db:
+        assert db.search("LegacyTitle")
+    assert (info.read_bytes(), info.stat().st_mtime_ns) == original
+
+
 @pytest.mark.parametrize("mixed", [False, True])
 def test_retry_restores_sidecars_without_rewriting_originals(sample, tmp_path, mixed):
     bili, _ = targets(sample, tmp_path)
