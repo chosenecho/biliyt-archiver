@@ -8,7 +8,7 @@
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-22C55E)](LICENSE)
-[![Status: v0.1.0 Beta](https://img.shields.io/badge/status-v0.1.0%20beta-F59E0B)](CHANGELOG.md)
+[![Version: v0.2.0](https://img.shields.io/badge/version-v0.2.0-16803C)](https://github.com/chosenecho/biliyt-archiver/releases)
 
 ## 快速开始
 
@@ -32,16 +32,16 @@ biliyt check
 ```
 
 > [!NOTE]
-> - **离线安装包**：可从 [GitHub Releases](https://github.com/chosenecho/biliyt-archiver/releases) 下载 `.whl` 后执行 `uv tool install biliyt-*.whl`。
+> - **本地安装包**可用 `uv tool install ./biliyt-0.2.0-py3-none-any.whl` 安装。首次安装仍需下载依赖或准备好本地缓存。
 > - **源码模式**：克隆仓库后执行 `uv sync`，用 `uv run biliyt <子命令>` 运行。
 
 ### 配置与同步流程
 
-编辑 `config.yaml`（完整字段见 [`config.example.yaml`](config.example.yaml) 与 [配置详解](docs/configuration.md)），配置代理、Cookie 并将目标 `enabled` 设为 `true`：
+编辑 `config.yaml`（参阅 [配置示例](config.example.yaml) 和 [常用配置](#常用配置)），配置代理、Cookie 并将目标 `enabled` 设为 `true`：
 
 ```bash
 biliyt probe                  # 1) 轻量探查各目标待下载条目（不写盘）
-biliyt sync --dry-run         # 2) 演练预览将要下载的条目
+biliyt sync --dry-run         # 2) 预览候选条目
 biliyt sync                   # 3) 正式增量同步所有启用的目标
 biliyt search "关键词" -k subtitle,article   # 4) 离线全文检索
 ```
@@ -63,32 +63,71 @@ biliyt search "关键词" -k subtitle,article   # 4) 离线全文检索
 - `search --kind` 支持：`video,subtitle,dynamic,article,comment`。
 - 退出码：`0` 成功；`1` 参数或配置错误；`2` 部分条目同步失败；`3` 存在其他正在运行的写入进程（`state/.sync.lock`）。
 
-## 归档目录与数据边界
+## 常用配置
 
-`downloads/` 是唯一事实源，保存媒体与可读稿件；`state/archives/` 与 `state/failed.jsonl` 负责增量同步与失败重试；`state/biliyt.db` 是可随时从 `downloads/` 零网络重建的 SQLite FTS5 索引。
+配置按全局、平台、创作者逐级覆盖。只填写需要修改的字段，显式设置的 `false` 也会生效。
 
-```text
-downloads/<platform>/<target_id>/
-├── 2026-01-01 - 标题 [BVxxx].mp4 / .info.json / .srt / .jpg / .comments.md / .comments.json
-├── profile/                  # UP 主最新档案（profile.md / profile.json / collections.json / assets/）
-├── dynamics/<日期 - ID>/     # 动态正文（dynamic.md/.json）、原图（images/）与精选评论
-├── articles/<日期 - cvID>/   # 专栏（article.md/.json）、插图（images/）与精选评论
-└── favorites/                # 公开收藏夹元数据清单（不下载他人视频）
+| 需求 | 设置或命令 |
+|---|---|
+| 添加创作者 | 在 `targets` 中设置唯一且稳定的 `id`、`source` 和 `enabled: true`。B 站可填 UID，YouTube 可填 `@handle` |
+| 选择 YouTube 栏目 | `youtube_tab` 可选 `videos`（默认）、`shorts`、`streams` 或 `raw` |
+| 控制画质与字幕 | 在 `media` 中设置 `max_height`、`subtitle_langs` 和 `write_auto_subtitles`。B 站弹幕使用 `write_danmaku: true` |
+| 筛选投稿 | 用 `filters` 设置日期、时长和关键词。`recent_limit` 限制检查范围，`max_downloads` 限制新增下载数 |
+| 分批补历史视频 | `biliyt sync --only videos --full --limit 15` 全量探查，每批最多补 15 条 |
+| 归档 B 站扩展内容 | 在 `platforms.bilibili.archive` 启用对应模块。收藏夹仅保存清单。用 `biliyt sync --only comments --refresh-comments` 刷新精选评论 |
 
-state/
-├── biliyt.db                 # SQLite WAL + FTS5 trigram 全文检索库（可随时 `db rebuild --reset`）
-├── archives/<target_id>.txt  # yt-dlp 与扩展模块已归档 ID 记录
-├── failed.jsonl              # 失败重试队列（`--retry-failed` 消费）
-├── last_run.json             # 最近一次运行摘要
-└── reports/                  # 历史同步 JSON 报告
+默认归档目录为 `downloads/<platform>/<target_id>/`。迁移时一并备份 `state/`，重建搜索索引无法恢复同步进度和失败队列。详见[存储结构](ARCHITECTURE.md#4-数据存储)。下游导入、文件关联和字段定义见[归档数据规范](DATA_CONTRACT.md)。
+
+### 只存字幕，之后再补视频
+
+在全局、平台或单个目标中设置 `media`。以下配置只保存中文字幕，自动字幕仍由 `write_auto_subtitles` 控制。
+
+```yaml
+media:
+  write_video: false
+  write_audio: false
+  write_subtitles: true
+  subtitle_langs: ["zh-Hans", "zh"]
+  write_info_json: false
+  write_thumbnail: false
+  write_danmaku: false
 ```
 
-## 安全与开发
+日常用 `biliyt sync` 增量更新。要补历史视频时，打开 `write_video`，先用 `biliyt sync --full --dry-run` 查看本地缺项，再用 `biliyt sync --full --limit 100` 分批补齐。演练列出的语言仍取决于平台是否提供。关闭某项保留已有文件，手动删除的已选文件会在全量同步时重新获取。
 
-- **凭据安全**：`config.yaml`、`cookies/`、`state/`、`downloads/` 已加入 `.gitignore`，分享日志前请清理 `SESSDATA`、`bili_jct` 与代理账密；安全问题请按 [SECURITY.md](SECURITY.md) 私密上报。
-- **开发与测试**：运行 `uv run pytest -v`（全离线）与 `uvx ruff check src tests`；维护约定见 [AGENTS.md](AGENTS.md)，常见问题见 [故障排查指南](docs/troubleshooting.md)。
+- `probe` 和 `sync --dry-run` 会联网查询，不回写 Cookie 文件。`--dry-run --limit N` 只预览前 N 条视频候选。实际同步按成功数计，遇到过滤或失败会继续尝试后面的候选。
+- B 站 `--full` 和整稿重试会核对已存投稿有没有新增分 P，包括原单 P 视频。列表缺少总数时会查询详情，核对失败会保留任务，稍后用 `--retry-failed` 重试。
+- `write_video` 默认开启。`write_audio` 默认关闭，开启后另存 M4A。本地提取前优先用当前投稿信息筛选，缺少标题或标签时可能需要联网查详情。仅选音频时在独立临时目录处理媒体。两项都关闭时仍可保存字幕、元数据、封面或 B 站弹幕。
+- 即使同步进度丢失，也会保护同名已有媒体、字幕和封面。增量同步匹配到已选的非空字幕或封面时可恢复进度，已有 SRT、VTT 也会进入检索索引。遇到元数据归属冲突，会保留原件并报错。选中的空文件只有在能确认归属时才会重取，空媒体不能记为成功。
+- 自定义文件名建议保留 `%(id)s`。缺少 ID 和配套元数据时，程序可能无法识别已有文件。用 `biliyt sync --retry-failed` 补缺。文件已齐全时仍会筛选，各分 P 独立恢复。重试期间索引失败会保留原件和失败任务，修复后可再次重试。
+- B 站开启 `archive.download_images` 后可用 `--full` 补已有动态、专栏的图片。关闭后，重试会跳过并保留补图任务。`biliyt sync --only comments` 可单独归档精选评论，无本地原文时保存到目标的 `comments/`。
+- `biliyt search` 支持查找独立的 SRT、VTT 和各语言字幕。结果列出目标和相对文件路径。旧索引可运行 `biliyt db rebuild --reset` 补齐路径和多语言索引。
+
+## 故障排查
+
+先运行 `biliyt check`。全局安装可用 `uv tool upgrade biliyt` 更新，源码环境可用 `uv sync --locked` 恢复锁定依赖。
+
+| 现象 | 处理 |
+|---|---|
+| B 站画质受限或浏览器 Cookie 被锁 | 检查账号权限。在平台的 `auth.cookies_file` 指定 Netscape 格式的 Cookie 文件 |
+| B 站返回 412 或 -352 | 暂停同步，减小 `filters.recent_limit`，增大 `rate_limit.sleep_requests`，稍后重试 |
+| YouTube 缺少格式或返回 403 | 检查 JS 运行时、yt-dlp-ejs、代理和登录状态。启用目标后用 `biliyt check --youtube-video VIDEO_ID` 联网检查格式，不下载媒体 |
+| Windows 缺少 `_ssl` 或 `_ctypes` | 在 PowerShell 设置 `$env:PYTHONPATH = "$PWD\.venv\Lib\site-packages;$PWD\src"`，用与虚拟环境同版本的系统 Python 运行 `python -m biliyt check` |
+| 任务部分失败 | 用 `biliyt status` 查看摘要，再运行 `biliyt sync --retry-failed` |
+| 搜索索引损坏 | 等待写入任务结束，运行 `biliyt db rebuild --reset` 离线重建 |
+
+## 安全政策
+
+安全修复覆盖 `main` 和最新的 0.x 发布版。请通过 [GitHub 私密报告](https://github.com/chosenecho/biliyt-archiver/security/advisories/new) 提交复现步骤、受影响命令及影响范围。维护者会在 7 天内确认收到并反馈处置计划。
+
+请勿在公开 Issue 披露漏洞细节。不要提交真实配置、Cookie、运行状态或归档内容。分享日志前清除登录信息和代理凭据。
+
+## 开发与历史记录
+
+[产品需求](PRD.md) · [系统架构](ARCHITECTURE.md) · [开发约定](AGENTS.md) · [版本发布](https://github.com/chosenecho/biliyt-archiver/releases)
+
+历史快照包括[变更记录](https://github.com/chosenecho/biliyt-archiver/blob/5377b78aed7f105bcb872582847f64c56a4dde09/CHANGELOG.md)、[离线性能报告](https://github.com/chosenecho/biliyt-archiver/blob/5377b78aed7f105bcb872582847f64c56a4dde09/docs/performance.md)和[回归清单](https://github.com/chosenecho/biliyt-archiver/blob/5377b78aed7f105bcb872582847f64c56a4dde09/docs/regressions.md)。报告中的倍率仅适用于对应的离线场景。
 
 ## 许可证
 
 基于 [MIT License](LICENSE) 开源。
-[开发计划](docs/development-plan.md) · [离线性能与验收报告](docs/performance.md) · [历史缺陷与回归保护](docs/regressions.md)

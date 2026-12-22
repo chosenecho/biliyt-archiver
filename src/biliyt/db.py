@@ -6,7 +6,8 @@ import json
 import re
 import sqlite3
 from bisect import bisect_left
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,9 +16,10 @@ from typing import Any
 from .bilibili.identifiers import bv_to_av
 from .bilibili.render import format_unix_date, format_unix_ts
 from .config import ResolvedTarget
-from .platform import Platform, extract_bilibili_uid
+from .outputs import is_temporary
+from .platform import Platform, extract_bilibili_uid, is_playlist
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SRT_INDEX_RE = re.compile(r"^\d+$")
 _SRT_TIME_RE = re.compile(r"^\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}")
@@ -230,6 +232,7 @@ _DDL_STATEMENTS: tuple[str, ...] = (
         body,
         published_at UNINDEXED,
         source_url UNINDEXED,
+        local_path UNINDEXED,
         tokenize = 'trigram'
     )
     """,
@@ -245,8 +248,8 @@ def _rel_posix(path: Path | None, base_dir: Path) -> str | None:
         return None
     try:
         return path.resolve().relative_to(base_dir.resolve()).as_posix()
-    except Exception:
-        return path.as_posix()
+    except ValueError:
+        return None
 
 
 def _normalize_upload_date(raw: str | None) -> str:
@@ -347,6 +350,7 @@ class SearchHit:
     snippet: str
     published_at: str
     source_url: str
+    local_path: str = ""
 
 
 class ArchiveDB:
@@ -367,6 +371,8 @@ class ArchiveDB:
     def _configure(self) -> None:
         self._conn.execute("PRAGMA journal_mode = WAL")
         self._conn.execute("PRAGMA synchronous = NORMAL")
+        # Schema changes may need a statement journal even in WAL mode.
+        self._conn.execute("PRAGMA temp_store = MEMORY")
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._conn.execute("PRAGMA busy_timeout = 5000")
 
@@ -381,6 +387,29 @@ class ArchiveDB:
                 self._conn.execute(
                     "INSERT INTO schema_migrations(version, applied_at, description) VALUES (?, ?, ?)",
                     (1, _utc_now_iso(), "Initial structured archive + FTS5 trigram schema"),
+                )
+
+            # An earlier deployment used migration 2 for snapshot and run IDs.
+            # Check the actual FTS columns so both historical schemas upgrade.
+            columns = {row[1] for row in self._conn.execute("PRAGMA table_info(search_fts)")}
+            if "local_path" not in columns:
+                # FTS5 cannot add a column in place. Keep old hits until files are reindexed.
+                self._conn.execute("CREATE TABLE biliyt_v1_hits AS SELECT * FROM search_fts")
+                self._conn.execute("DROP TABLE search_fts")
+                self._conn.execute(_DDL_STATEMENTS[-1])
+                self._conn.execute("""
+                    INSERT INTO search_fts
+                    SELECT f.target_id, f.kind,
+                           f.item_id, f.display_title,
+                           f.title, f.body, f.published_at, f.source_url, v.subtitle_relpath
+                    FROM biliyt_v1_hits f LEFT JOIN videos v
+                    ON f.kind = 'subtitle' AND v.target_id = f.target_id AND v.video_id = f.item_id
+                """)
+                self._conn.execute("DROP TABLE biliyt_v1_hits")
+            if 2 not in applied:
+                self._conn.execute(
+                    "INSERT INTO schema_migrations VALUES (?, ?, ?)",
+                    (2, _utc_now_iso(), "Relative file paths in search results"),
                 )
 
     def close(self) -> None:
@@ -426,19 +455,29 @@ class ArchiveDB:
         published_at: str,
         source_url: str,
         display_title: str | None = None,
+        local_path: str | None = None,
     ) -> None:
-        self._conn.execute(
-            "DELETE FROM search_fts WHERE target_id = ? AND kind = ? AND item_id = ?",
-            (target_id, kind, item_id),
-        )
+        if kind == "subtitle" and local_path:
+            # Several languages may share a video ID. Replace only this file
+            # and any legacy, pathless entry for the same video.
+            self._conn.execute(
+                "DELETE FROM search_fts WHERE target_id = ? AND kind = 'subtitle' "
+                "AND (local_path = ? OR (local_path IS NULL AND item_id = ?))",
+                (target_id, local_path, item_id),
+            )
+        else:
+            self._conn.execute(
+                "DELETE FROM search_fts WHERE target_id = ? AND kind = ? AND item_id = ?",
+                (target_id, kind, item_id),
+            )
         if not (title.strip() or body.strip()):
             return
         self._conn.execute(
             """
             INSERT INTO search_fts(
-                target_id, kind, item_id, display_title, title, body, published_at, source_url
+                target_id, kind, item_id, display_title, title, body, published_at, source_url, local_path
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 target_id,
@@ -449,6 +488,7 @@ class ArchiveDB:
                 body,
                 published_at,
                 source_url,
+                local_path,
             ),
         )
 
@@ -540,6 +580,7 @@ class ArchiveDB:
         info_json_relpath: str | None = None,
         subtitle_relpath: str | None = None,
         thumbnail_relpath: str | None = None,
+        index_subtitle: bool = True,
     ) -> None:
         video_id = str(info.get("id") or info.get("display_id") or "")
         if not video_id:
@@ -611,18 +652,21 @@ class ArchiveDB:
             self._upsert_fts(
                 target_id=target_id,
                 kind="video",
+                local_path=info_json_relpath or video_relpath,
                 item_id=video_id,
                 title=title,
                 body=desc,
                 published_at=upload_date,
                 source_url=url,
             )
-            if subtitle_text.strip():
+            if index_subtitle and subtitle_text.strip():
                 self._upsert_fts(
                     target_id=target_id,
                     kind="subtitle",
                     item_id=video_id,
-                    title=title,
+                    local_path=subtitle_relpath,
+                    title=f"{title} {Path(subtitle_relpath).name}" if subtitle_relpath else title,
+                    display_title=title,
                     body=subtitle_text,
                     published_at=upload_date,
                     source_url=url,
@@ -707,6 +751,7 @@ class ArchiveDB:
             self._upsert_fts(
                 target_id=target_id,
                 kind="dynamic",
+                local_path=f"{folder_relpath}/dynamic.json" if folder_relpath else None,
                 item_id=dyn_id,
                 title=f"动态 {dyn_id}",
                 body=full_body,
@@ -787,6 +832,7 @@ class ArchiveDB:
             self._upsert_fts(
                 target_id=target_id,
                 kind="article",
+                local_path=f"{folder_relpath}/article.json" if folder_relpath else None,
                 item_id=f"cv{cv_id}",
                 title=title,
                 body=plain_text,
@@ -805,6 +851,7 @@ class ArchiveDB:
         source_url: str,
         bundle: dict[str, Any],
         up_uid: int | str | None = None,
+        local_path: str | None = None,
     ) -> int:
         """Upsert all root and nested replies from a curated comment bundle. Returns row count."""
         fetched_at = str(bundle.get("fetched_at") or _utc_now_iso())
@@ -898,6 +945,7 @@ class ArchiveDB:
                 self._upsert_fts(
                     target_id=target_id,
                     kind="comment",
+                    local_path=local_path,
                     item_id=f"{carrier_kind}:{oid}:{rpid}",
                     display_title=label,
                     title="",
@@ -1014,7 +1062,7 @@ class ArchiveDB:
             sql = f"""
                 SELECT target_id, kind, item_id, display_title,
                        snippet(search_fts, 5, '«', '»', '...', 24) AS snip,
-                       body, published_at, source_url
+                       body, published_at, source_url, local_path
                 FROM search_fts
                 WHERE {' AND '.join(where_clauses)}
                 ORDER BY bm25(search_fts)
@@ -1036,6 +1084,7 @@ class ArchiveDB:
                         snippet=re.sub(r"\s+", " ", snip),
                         published_at=str(r["published_at"] or ""),
                         source_url=str(r["source_url"] or ""),
+                        local_path=str(r["local_path"] or ""),
                     )
                 )
             return hits
@@ -1047,7 +1096,7 @@ class ArchiveDB:
             params.extend([like_pat, like_pat])
 
         sql = f"""
-            SELECT target_id, kind, item_id, display_title, body, published_at, source_url
+            SELECT target_id, kind, item_id, display_title, body, published_at, source_url, local_path
             FROM search_fts
             WHERE {' AND '.join(where_clauses)}
             ORDER BY published_at DESC
@@ -1064,6 +1113,7 @@ class ArchiveDB:
                 snippet=_build_like_snippet(str(r["body"] or r["display_title"] or ""), tokens[0]),
                 published_at=str(r["published_at"] or ""),
                 source_url=str(r["source_url"] or ""),
+                local_path=str(r["local_path"] or ""),
             )
             for r in rows
         ]
@@ -1097,12 +1147,63 @@ class ArchiveDB:
 # ---------------------------------------------------------------------------
 
 
-def _find_best_subtitle(base_dir: Path, stem: str, cache: dict[Path, list[Path]] | None) -> Path | None:
+def _matches_subtitle(path: Path, stem: str) -> bool:
+    # Match an exact basename with at most one language suffix.
+    return path.stem == stem or (path.stem.startswith(stem + ".") and "." not in path.stem[len(stem) + 1:])
+
+
+def index_subtitle_file(
+    db: ArchiveDB, target: ResolvedTarget, path: Path, *, errors: list[str] | None = None,
+    info: dict[str, Any] | None = None, body: str | None = None,
+) -> bool:
+    """Index one language by relative file name, with optional sibling metadata."""
+    if not path.is_absolute():
+        path = target.download_dir / path
+    rel = _rel_posix(path, target.download_dir)
+    if not rel or path.suffix.lower() not in {".srt", ".vtt"} or not path.is_file():
+        return False
+    if info is None:
+        info = {}
+        for stem in dict.fromkeys((path.stem, path.stem.rsplit(".", 1)[0])):
+            sibling = path.with_name(stem + ".info.json")
+            if sibling.is_file():
+                try:
+                    value = json.loads(sibling.read_text(encoding="utf-8"))
+                    if isinstance(value, dict) and not is_playlist(value):
+                        info = value
+                except (OSError, ValueError):
+                    pass  # A damaged metadata file must not hide usable subtitles.
+                break
+    try:
+        if body is None:
+            body = extract_srt_plain_text(path)
+    except OSError as exc:
+        if errors is not None:
+            errors.append(f"{path}: {exc}")
+        return False
+    vid = str(info.get("id") or info.get("display_id") or "")
+    title = str(info.get("title") or vid)
+    url = str(info.get("webpage_url") or "")
+    if not url and vid and target.platform == Platform.BILIBILI:
+        url = f"https://www.bilibili.com/video/{vid}"
+    with nullcontext() if db._conn.in_transaction else db._conn:
+        db._upsert_fts(
+            target_id=target.id,
+            kind="subtitle",
+            item_id=vid or rel,
+            local_path=rel,
+            display_title=title or path.name,
+            title=f"{title} {path.name}".strip(),
+            body=body,
+            published_at=_normalize_upload_date(info.get("upload_date")),
+            source_url=url,
+        )
+    return True
+
+
+def _find_subtitles(base_dir: Path, stem: str, cache: dict[Path, list[Path]] | None) -> list[Path]:
     preferred_suffixes = (".ai-zh.srt", ".zh-Hans.srt", ".zh-CN.srt", ".zh.srt", ".zh-Hant.srt", ".en.srt")
-    for suf in preferred_suffixes:
-        cand = base_dir / f"{stem}{suf}"
-        if cand.exists():
-            return cand
+    matches = []
     # A rebuild can have thousands of metadata files and no subtitles. List once per folder.
     if cache is None:
         cache = {}
@@ -1114,9 +1215,11 @@ def _find_best_subtitle(base_dir: Path, stem: str, cache: dict[Path, list[Path]]
         cand = candidates[i]
         if not cand.name.lower().startswith(stem.lower()):
             break
-        if cand.name.startswith(stem) and cand.is_file():
-            return cand
-    return None
+        if _matches_subtitle(cand, stem) and cand.is_file():
+            if cand.stem == stem or not cand.with_suffix(".info.json").is_file():
+                matches.append(cand)
+    priorities = {stem + suffix: i for i, suffix in enumerate(preferred_suffixes)}
+    return sorted(matches, key=lambda p: priorities.get(p.name, len(priorities)))
 
 
 def _find_sibling_by_ext(base_dir: Path, stem: str, exts: tuple[str, ...]) -> Path | None:
@@ -1142,21 +1245,27 @@ def index_video_info_file(
     errors: list[str] | None = None,
     paths: dict[str, Path | str | None] | None = None,
     subtitle_cache: dict[Path, list[Path]] | None = None,
+    subtitle_results: dict[Path, bool] | None = None,
 ) -> bool:
     """Index one downloaded video's `.info.json` and sibling media/subtitle/thumbnail files."""
     try:
-        info = json.loads(info_file.read_text(encoding="utf-8", errors="ignore"))
+        info = json.loads(info_file.read_text(encoding="utf-8"))
         if not isinstance(info, dict):
             raise ValueError(f"Metadata must be a JSON object: {info_file.name}")
+        if is_playlist(info):
+            return False
+        if not (info.get("id") or info.get("display_id")):
+            raise ValueError("Video metadata lacks id or display_id")
     except Exception as exc:
         if errors is not None:
             errors.append(f"{info_file}: {exc}")
         return False
 
     stem = info_file.name.removesuffix(".info.json")
+    subtitles = _find_subtitles(info_file.parent, stem, subtitle_cache)
     siblings = {
         "media": _find_sibling_by_ext(info_file.parent, stem, (".mp4", ".mkv", ".webm")),
-        "subtitle": _find_best_subtitle(info_file.parent, stem, subtitle_cache),
+        "subtitle": subtitles[0] if subtitles else None,
         "thumbnail": _find_sibling_by_ext(info_file.parent, stem, (".jpg", ".png", ".webp")),
     }
     aliases = {
@@ -1175,7 +1284,17 @@ def index_video_info_file(
         resolved[kind] = chosen if (chosen and chosen.is_file()) else None
 
     subtitle_path = resolved["subtitle"]
-    subtitle_text = extract_srt_plain_text(subtitle_path) if subtitle_path else ""
+    subtitle_text = ""
+    if subtitle_path:
+        try:
+            subtitle_text = extract_srt_plain_text(subtitle_path)
+        except Exception as exc:
+            if subtitle_results is None:
+                raise
+            if errors is not None:
+                errors.append(f"{subtitle_path}: {exc}")
+            subtitle_results[subtitle_path] = False
+            subtitle_path = None
     db.upsert_video(
         target_id=target.id,
         platform=target.platform.value,
@@ -1185,8 +1304,36 @@ def index_video_info_file(
         info_json_relpath=_rel_posix(info_file, target.download_dir),
         subtitle_relpath=_rel_posix(subtitle_path, target.download_dir),
         thumbnail_relpath=_rel_posix(resolved["thumbnail"], target.download_dir),
+        index_subtitle=subtitle_results is None,
     )
+    for path in subtitles:
+        if subtitle_results is None:
+            if path != subtitle_path:
+                index_subtitle_file(db, target, path, errors=errors)
+        elif path not in subtitle_results:
+            subtitle_results[path] = False
+            with _rebuild_file(db, path, errors):
+                subtitle_results[path] = index_subtitle_file(
+                    db, target, path, errors=errors, info=info,
+                    body=subtitle_text if path == subtitle_path else None,
+                )
     return True
+
+
+@contextmanager
+def _rebuild_file(db: ArchiveDB, path: Path, errors: list[str] | None) -> Iterator[None]:
+    """Roll back partial writes for this file without discarding the rebuild batch."""
+    db._conn.execute("SAVEPOINT archive_file")
+    try:
+        yield
+    except BaseException as exc:
+        db._conn.execute("ROLLBACK TO archive_file")
+        if not isinstance(exc, Exception):
+            raise
+        if errors is not None:
+            errors.append(f"{path}: {exc}")
+    finally:
+        db._conn.execute("RELEASE archive_file")
 
 
 def _index_comment_bundle(
@@ -1201,7 +1348,7 @@ def _index_comment_bundle(
     source_url: str,
     up_uid: int | None,
 ) -> int:
-    bundle = json.loads(comment_file.read_text(encoding="utf-8", errors="ignore"))
+    bundle = json.loads(comment_file.read_text(encoding="utf-8"))
     if not isinstance(bundle, dict):
         return 0
     oid = str(bundle.get("oid") or default_oid or "")
@@ -1210,13 +1357,14 @@ def _index_comment_bundle(
         return 0
     return db.upsert_comments(
         target_id=target.id,
-        carrier_kind=carrier_kind,
+        carrier_kind=str(bundle.get("carrier_kind") or carrier_kind),
+        local_path=_rel_posix(comment_file, target.download_dir),
         oid=oid,
         rtype=rtype,
-        carrier_title=carrier_title,
-        source_url=source_url,
+        carrier_title=str(bundle.get("carrier_title") or carrier_title),
+        source_url=str(bundle.get("source_url") or source_url),
         bundle=bundle,
-        up_uid=up_uid,
+        up_uid=bundle.get("up_uid") or up_uid,
     )
 
 
@@ -1224,12 +1372,15 @@ def rebuild_target_from_disk(
     db: ArchiveDB, target: ResolvedTarget, *, errors: list[str] | None = None
 ) -> dict[str, int]:
     """Rebuild SQLite archive rows for one target purely from files in `download_dir`."""
-    counts = {"profiles": 0, "videos": 0, "dynamics": 0, "articles": 0, "favorites": 0, "comments": 0}
+    counts = {"subtitles": 0, "profiles": 0, "videos": 0, "dynamics": 0, "articles": 0, "favorites": 0, "comments": 0}
     root = target.download_dir
     if not root.is_dir():
         return counts
 
     up_uid = extract_bilibili_uid(target.source)
+
+    def archive_files(directory: Path, pattern: str) -> list[Path]:
+        return sorted(p for p in directory.glob(pattern) if not is_temporary(target, p))
 
     def _record_err(ctx: Path | str, exc: Exception) -> None:
         if errors is not None:
@@ -1237,7 +1388,7 @@ def rebuild_target_from_disk(
 
     # 1. Profile
     profile_json = root / "profile" / "profile.json"
-    if profile_json.is_file():
+    if not is_temporary(target, profile_json) and profile_json.is_file():
         try:
             payload = json.loads(profile_json.read_text(encoding="utf-8"))
             collections = payload.get("collections")
@@ -1262,13 +1413,21 @@ def rebuild_target_from_disk(
 
     # 2. Videos & sibling video comments
     subtitles: dict[Path, list[Path]] = {}
+    subtitle_results: dict[Path, bool] = {}
+    attempted_comments: set[Path] = set()
     with db._conn:
-        for i, info_file in enumerate(sorted(root.rglob("*.info.json"))):
+        for i, info_file in enumerate(archive_files(root, "**/*.info.json")):
             if i and i % 128 == 0:
                 db._conn.commit()
             if not db._conn.in_transaction:
                 db._conn.execute("BEGIN")
-            if not index_video_info_file(db, target, info_file, errors=errors, subtitle_cache=subtitles):
+            indexed = False
+            with _rebuild_file(db, info_file, errors):
+                indexed = index_video_info_file(
+                    db, target, info_file, errors=errors, subtitle_cache=subtitles,
+                    subtitle_results=subtitle_results,
+                )
+            if not indexed:
                 continue
             counts["videos"] += 1
             comments_file = info_file.with_name(info_file.name.removesuffix(".info.json") + ".comments.json")
@@ -1277,9 +1436,10 @@ def rebuild_target_from_disk(
             # A malformed comment bundle must not roll back the videos preceding it.
             db._conn.commit()
             try:
-                info = json.loads(info_file.read_text(encoding="utf-8", errors="ignore"))
+                info = json.loads(info_file.read_text(encoding="utf-8"))
                 vid = str(info.get("id") or info.get("display_id") or "")
                 aid = str(info.get("aid") or bv_to_av(vid) or "")
+                attempted_comments.add(comments_file)
                 counts["comments"] += _index_comment_bundle(
                     db,
                     target=target,
@@ -1297,7 +1457,8 @@ def rebuild_target_from_disk(
     # 3. Dynamics & comments
     dyn_root = root / "dynamics"
     if dyn_root.is_dir():
-        for dyn_file in sorted(dyn_root.glob("*/dynamic.json")):
+        for dyn_file in archive_files(dyn_root, "*/dynamic.json"):
+            source_file = dyn_file
             try:
                 item = json.loads(dyn_file.read_text(encoding="utf-8"))
                 dyn_id = str(item.get("id_str") or "")
@@ -1306,7 +1467,7 @@ def rebuild_target_from_disk(
                 img_dir = dyn_file.parent / "images"
                 images = (
                     [_rel_posix(p, root) for p in sorted(img_dir.iterdir()) if p.is_file()]
-                    if img_dir.is_dir()
+                    if not is_temporary(target, img_dir) and img_dir.is_dir()
                     else []
                 )
                 db.upsert_dynamic(
@@ -1320,24 +1481,29 @@ def rebuild_target_from_disk(
                 comments_file = dyn_file.with_name("comments.json")
                 if comments_file.is_file():
                     basic = item.get("basic") or {}
+                    default_oid = str(basic.get("comment_id_str") or dyn_id)
+                    default_rtype = int(basic.get("comment_type") or 17)
+                    source_file = comments_file
+                    attempted_comments.add(comments_file)
                     counts["comments"] += _index_comment_bundle(
                         db,
                         target=target,
                         comment_file=comments_file,
                         carrier_kind="dynamic",
-                        default_oid=str(basic.get("comment_id_str") or dyn_id),
-                        default_rtype=int(basic.get("comment_type") or 17),
+                        default_oid=default_oid,
+                        default_rtype=default_rtype,
                         carrier_title=f"动态 {dyn_id}",
                         source_url=f"https://t.bilibili.com/{dyn_id}",
                         up_uid=up_uid,
                     )
             except Exception as exc:
-                _record_err(dyn_file, exc)
+                _record_err(source_file, exc)
 
     # 4. Articles & comments
     art_root = root / "articles"
     if art_root.is_dir():
-        for art_file in sorted(art_root.glob("*/article.json")):
+        for art_file in archive_files(art_root, "*/article.json"):
+            source_file = art_file
             try:
                 payload = json.loads(art_file.read_text(encoding="utf-8"))
                 meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
@@ -1347,7 +1513,7 @@ def rebuild_target_from_disk(
                 img_dir = art_file.parent / "images"
                 images = (
                     [_rel_posix(p, root) for p in sorted(img_dir.iterdir()) if p.is_file()]
-                    if img_dir.is_dir()
+                    if not is_temporary(target, img_dir) and img_dir.is_dir()
                     else []
                 )
                 db.upsert_article(
@@ -1360,6 +1526,8 @@ def rebuild_target_from_disk(
                 counts["articles"] += 1
                 comments_file = art_file.with_name("comments.json")
                 if comments_file.is_file():
+                    source_file = comments_file
+                    attempted_comments.add(comments_file)
                     counts["comments"] += _index_comment_bundle(
                         db,
                         target=target,
@@ -1372,12 +1540,41 @@ def rebuild_target_from_disk(
                         up_uid=up_uid,
                     )
             except Exception as exc:
-                _record_err(art_file, exc)
+                _record_err(source_file, exc)
+
+    # Subtitles and comment bundles can exist without any carrier metadata.
+    for path in archive_files(root, "**/*"):
+        if path.suffix.lower() in {".srt", ".vtt"}:
+            if path not in subtitle_results:
+                # No successfully indexed carrier. Never reopen rejected metadata.
+                with _rebuild_file(db, path, errors):
+                    subtitle_results[path] = index_subtitle_file(db, target, path, errors=errors, info={})
+            continue
+        if path.suffix.lower() != ".json" or path in attempted_comments:
+            continue
+        if path.parent == root / "comments":
+            kind = ""
+        elif path.name.endswith(".comments.json"):
+            kind = "video"
+        elif path.name == "comments.json" and path.parent.parent in (dyn_root, art_root):
+            kind = "dynamic" if path.parent.parent == dyn_root else "article"
+        else:
+            continue
+        try:
+            counts["comments"] += _index_comment_bundle(
+                db, target=target, comment_file=path, carrier_kind=kind,
+                default_oid="", default_rtype={"dynamic": 17, "article": 12}.get(kind, 1),
+                carrier_title=path.name, source_url="", up_uid=up_uid,
+            )
+        except Exception as exc:
+            _record_err(path, exc)
+
+    counts["subtitles"] = sum(subtitle_results.values())
 
     # 5. Favorites
     fav_root = root / "favorites"
     if fav_root.is_dir():
-        for fav_file in sorted(fav_root.glob("fav_*.json")):
+        for fav_file in archive_files(fav_root, "fav_*.json"):
             try:
                 payload = json.loads(fav_file.read_text(encoding="utf-8"))
                 db.upsert_favorite_folder(

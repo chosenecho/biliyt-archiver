@@ -33,6 +33,8 @@ class PathsConfig(_ConfigModel):
 
 
 class MediaConfig(_ConfigModel):
+    write_video: bool = True
+    write_audio: bool = False
     max_height: int | None = Field(default=1080, ge=144)
     container: Literal["mp4", "mkv", "webm"] = "mp4"
     prefer_codec: Literal["auto", "avc", "hevc", "av1"] = "auto"
@@ -193,6 +195,7 @@ def _override_input(value: Any) -> Any:
 
 
 class PlatformConfig(_ConfigModel):
+    media: _MediaOverride | None = None
     proxy: str | None = None
     auth: AuthConfig = Field(default_factory=AuthConfig)
     rate_limit: _RateLimitOverride | None = None
@@ -201,7 +204,7 @@ class PlatformConfig(_ConfigModel):
     extractor_args: dict[str, dict[str, list[str]]] = Field(default_factory=dict)
     archive: _ArchiveOverride | None = None
 
-    @field_validator("rate_limit", "archive", mode="before")
+    @field_validator("media", "rate_limit", "archive", mode="before")
     @classmethod
     def _accept_concrete_models(cls, value: Any) -> Any:
         return _override_input(value)
@@ -341,7 +344,7 @@ def _resolve_models(
     assert target.platform is not None
     platform_cfg = config.platforms.get(target.platform, PlatformConfig())
 
-    media = _merge_model(config.media, target.media)
+    media = _merge_model(_merge_model(config.media, platform_cfg.media), target.media)
     filters = _merge_model(config.filters, target.filters)
     rate_limit = _merge_model(config.rate_limit, platform_cfg.rate_limit)
     rate_limit = _merge_model(rate_limit, target.rate_limit)
@@ -388,7 +391,7 @@ def resolve_target(config: AppConfig, target: TargetConfig, base_dir: Path) -> R
     subdir = target.output_subdir or f"{target.platform.value}/{target.id}"
     download_dir = (download_root / subdir).resolve()
     state_dir = _resolve_path(config.paths.state_dir, base_dir)
-    temp_dir = _resolve_path(config.paths.temp_dir, base_dir) if config.paths.temp_dir else None
+    temp_dir = (base_dir / Path(config.paths.temp_dir).expanduser()).resolve() if config.paths.temp_dir else None
 
     url = normalize_target_url(target.source, target.platform, youtube_tab=target.youtube_tab)
     return ResolvedTarget(

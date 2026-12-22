@@ -98,23 +98,36 @@ class ImageLocalizer:
         self._client = client
         self._enabled = enabled
         self._referer = referer
+        self.missing: list[str] = []
 
-    def localize(self, urls: list[str], dest_dir: Path, *, rel_prefix: str = "images") -> dict[str, str]:
+    def localize(self, urls: list[str], dest_dir: Path, *, rel_prefix: str = "images",
+                 dry_run: bool = False) -> dict[str, str]:
         mapping: dict[str, str] = {}
         if not self._enabled:
             return mapping
-        dest_dir.mkdir(parents=True, exist_ok=True)
+        self.missing.clear()
         unique_urls = list(dict.fromkeys(normalize_url(u) for u in urls if normalize_url(u)))
         for idx, url in enumerate(unique_urls, start=1):
             digest = hashlib.sha1(url.encode("utf-8")).hexdigest()[:10]
-            existing = sorted(p for p in dest_dir.glob(f"*_{digest}.*") if p.is_file() and p.suffix != ".tmp")
+            existing = sorted(
+                p for p in dest_dir.glob(f"*_{digest}.*")
+                if p.is_file() and p.suffix.lower() in _CONTENT_TYPE_EXT.values() and p.stat().st_size
+            )
             if existing:
                 mapping[url] = f"{rel_prefix}/{existing[0].name}"
                 continue
+            self.missing.append(url)
+            if dry_run:
+                continue
             try:
+                dest_dir.mkdir(parents=True, exist_ok=True)
                 data, ctype = self._client.download_binary(url, referer=self._referer)
                 filename = f"{idx:02d}_{digest}{_guess_image_ext(url, ctype)}"
-                (dest_dir / filename).write_bytes(data)
+                if not data:
+                    continue
+                temp = dest_dir / (filename + ".tmp")
+                temp.write_bytes(data)
+                temp.replace(dest_dir / filename)
             except (BilibiliRiskControlError, BilibiliAuthError):
                 raise
             except Exception:

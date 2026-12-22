@@ -330,6 +330,15 @@ class BilibiliWebClient:
             referer=f"https://space.bilibili.com/{uid}/channel/collectiondetail",
         )
 
+    def get_videos_page(self, uid: int, *, pn: int = 1, ps: int = 30) -> dict[str, Any]:
+        return self.get_json(
+            "https://api.bilibili.com/x/space/wbi/arc/search",
+            params={"mid": uid, "pn": pn, "ps": ps, "order": "pubdate", "platform": "web",
+                    "tid": 0, "web_location": "333.1387"},
+            signed=True,
+            referer=f"https://space.bilibili.com/{uid}/upload/video",
+        )
+
     def get_dynamics_page(self, uid: int, *, offset: str = "") -> dict[str, Any]:
         params: dict[str, Any] = {
             "host_mid": uid,

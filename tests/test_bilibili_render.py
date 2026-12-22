@@ -213,8 +213,13 @@ def test_image_localizer_skips_errors_and_propagates_circuit_breaker(tmp_path) -
 def test_normalize_url_and_profile_banner_resolve_bfs_relative_paths() -> None:
     from biliyt.bilibili.render import extract_profile_banner_url, normalize_url
 
-    assert normalize_url("bfs/space/cb1c3ef50e22.png") == "https://i0.hdslb.com/bfs/space/cb1c3ef50e22.png"
-    assert normalize_url("/bfs/space/cb1c3ef50e22.png") == "https://i0.hdslb.com/bfs/space/cb1c3ef50e22.png"
+    path = "bfs/space/cb1c3ef50e22.png"
+    expected = f"https://i0.hdslb.com/{path}"
+    for prefix in ("", "/", "//i0.hdslb.com/", "https://i0.hdslb.com/"):
+        url = prefix + path
+        assert normalize_url(url) == expected
+        assert extract_profile_banner_url({"top_photo": url}) == expected
+        assert extract_profile_banner_url({"top_photo_v2": {"l_img": url}}) == expected
     assert normalize_url("//i1.hdslb.com/bfs/face/a.jpg") == "https://i1.hdslb.com/bfs/face/a.jpg"
     assert extract_profile_banner_url({
         "top_photo": "bfs/space/cb1c3ef50e22.png",

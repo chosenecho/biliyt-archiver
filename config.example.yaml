@@ -12,6 +12,9 @@ paths:
   filename_template: "%(upload_date>%Y-%m-%d|unknown)s - %(title).120B [%(id)s].%(ext)s"
 
 media:
+  # 视频与独立音频分别保存。两者均关闭时仍可归档字幕、封面、元数据或弹幕。
+  write_video: true
+  write_audio: false
   # 分辨率上限：1080 / 2160 / null（null 表示不限画质）
   max_height: 1080
   # 自动混流目标容器：mp4 | mkv | webm

@@ -2,15 +2,38 @@
 
 from __future__ import annotations
 
+import io
+import re
 import shutil
+from http.cookiejar import NETSCAPE_MAGIC_RGX
 from pathlib import Path
 from typing import Any, Callable
 
 from yt_dlp.networking.impersonate import ImpersonateTarget
+from yt_dlp.postprocessor.ffmpeg import FFmpegExtractAudioPP
 from yt_dlp.utils import DateRange, parse_filesize
 
 from .config import FilterConfig, MediaConfig, ResolvedTarget
 from .platform import Platform
+
+
+class ExtractM4APP(FFmpegExtractAudioPP):
+    """Extract in private scratch space, then move only the M4A into the archive."""
+
+    def __init__(self, downloader):
+        super().__init__(downloader, preferredcodec="m4a", nopostoverwrites=True)
+
+    def run(self, info):
+        final = Path(self._downloader.prepare_filename(info, "subtitle"))
+        paths = self.get_param("paths")
+        scratch = Path(paths["home"]).resolve()
+        source = Path(info["filepath"])
+        if (scratch != Path(paths["temp"]).resolve() or not source.resolve().is_relative_to(scratch)
+                or source.is_symlink() or final.resolve().is_relative_to(scratch)):
+            raise RuntimeError(f"音频源不在独立临时目录，未修改: {source}")
+        remove, result = super().run(info)
+        result["__finaldir"] = str(final.parent)
+        return remove, result
 
 
 def detect_js_runtimes(setting: str | None) -> dict[str, dict[str, str | None]]:
@@ -61,6 +84,9 @@ def parse_cookies_from_browser(spec: str) -> tuple[str, str | None, str | None, 
 
 def build_format_options(media: MediaConfig) -> tuple[str, list[str]]:
     """Return `(format_selector, format_sort)` for yt-dlp."""
+    if media.write_audio and not media.write_video:
+        return "bestaudio/best", []
+
     height_filter = f"[height<={media.max_height}]" if media.max_height else ""
 
     codec_prefix_map = {
@@ -161,11 +187,21 @@ def evaluate_video_filters(
 def build_match_filter(
     filters: FilterConfig,
     platform: Platform,
+    on_filtered: Callable[[str], None] | None = None,
 ) -> Callable[..., str | None]:
     """Create a yt-dlp compatible `match_filter` callable."""
+    # yt-dlp checks its own daterange before calling match_filter, hiding the skip.
+    dates = build_daterange(filters)
 
     def _match_filter(info: dict[str, Any], *, incomplete: bool = False) -> str | None:
-        return evaluate_video_filters(info, filters, platform, incomplete=incomplete)
+        date = info.get("upload_date")
+        if dates is not None and date is not None and date not in dates:
+            reason = f"上传日期 {date} 不在范围 {dates} 内"
+        else:
+            reason = evaluate_video_filters(info, filters, platform, incomplete=incomplete)
+        if reason is not None and on_filtered is not None:
+            on_filtered(reason)
+        return reason
 
     return _match_filter
 
@@ -201,6 +237,27 @@ def _apply_common_network_and_auth(opts: dict[str, Any], target: ResolvedTarget)
     opts["retries"] = target.rate_limit.retries
 
 
+def _probe_cookies(path: str) -> io.StringIO:
+    # yt-dlp writes back on close and may print malformed entries verbatim.
+    try:
+        cookies = Path(path).read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError):
+        raise ValueError("无法读取 Cookie 文件，请检查路径、权限和 UTF-8 编码") from None
+    if not NETSCAPE_MAGIC_RGX.match(cookies):
+        raise ValueError("Cookie 文件缺少 Netscape 格式文件头")
+    for line in cookies.split("\n"):
+        if not line.strip() or (line.startswith("#") and not line.startswith("#HttpOnly_")):
+            continue
+        fields = line.removeprefix("#HttpOnly_").split("\t")
+        if (
+            len(fields) != 7
+            or fields[0].startswith(".") != (fields[1] == "TRUE")
+            or (fields[4] and not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", fields[4]))
+        ):
+            raise ValueError("Cookie 文件格式错误，请使用 Netscape 格式")
+    return io.StringIO(cookies)
+
+
 def build_probe_opts(
     target: ResolvedTarget,
     *,
@@ -213,6 +270,7 @@ def build_probe_opts(
         "quiet": True,
         "no_warnings": True,
         "extract_flat": "in_playlist",
+        "cachedir": False,
         "skip_download": True,
         "ignoreerrors": True,
     }
@@ -227,6 +285,8 @@ def build_probe_opts(
             opts["playlistend"] = effective_limit
 
     _apply_common_network_and_auth(opts, target)
+    if cookiefile := opts.get("cookiefile"):
+        opts["cookiefile"] = _probe_cookies(cookiefile)
     return opts
 
 
@@ -237,6 +297,7 @@ def build_download_opts(
     simulate: bool = False,
     progress_hooks: list[Callable[[dict[str, Any]], None]] | None = None,
     postprocessor_hooks: list[Callable[[dict[str, Any]], None]] | None = None,
+    on_filtered: Callable[[str], None] | None = None,
     logger: Any | None = None,
 ) -> dict[str, Any]:
     """Build complete yt-dlp options for downloading a single video or playlist item."""
@@ -244,7 +305,7 @@ def build_download_opts(
     fmt, sort_order = build_format_options(media)
 
     postprocessors: list[dict[str, Any]] = []
-    if target.platform == Platform.YOUTUBE and media.sponsorblock_remove:
+    if media.write_video and target.platform == Platform.YOUTUBE and media.sponsorblock_remove:
         cats = set(media.sponsorblock_remove)
         postprocessors.append(
             {
@@ -255,7 +316,9 @@ def build_download_opts(
             }
         )
 
-    if media.write_subtitles and media.subtitle_format != "original":
+    # For mixed Bilibili tracks the engine registers conversion after detaching XML.
+    with_danmaku = target.platform == Platform.BILIBILI and media.write_danmaku
+    if media.write_subtitles and media.subtitle_format != "original" and not with_danmaku:
         postprocessors.append(
             {
                 "key": "FFmpegSubtitlesConvertor",
@@ -273,7 +336,7 @@ def build_download_opts(
             }
         )
 
-    if target.platform == Platform.YOUTUBE and media.sponsorblock_remove:
+    if media.write_video and target.platform == Platform.YOUTUBE and media.sponsorblock_remove:
         cats = set(media.sponsorblock_remove)
         postprocessors.append(
             {
@@ -286,10 +349,10 @@ def build_download_opts(
             }
         )
 
-    if media.embed_subtitles and media.write_subtitles:
+    if media.write_video and media.embed_subtitles and media.write_subtitles:
         postprocessors.append({"key": "FFmpegEmbedSubtitle"})
 
-    if media.embed_metadata or media.embed_chapters:
+    if media.write_video and (media.embed_metadata or media.embed_chapters):
         postprocessors.append(
             {
                 "key": "FFmpegMetadata",
@@ -299,11 +362,15 @@ def build_download_opts(
             }
         )
 
-    if media.embed_thumbnail and media.write_thumbnail:
+    if media.write_video and media.embed_thumbnail and media.write_thumbnail:
         postprocessors.append({"key": "EmbedThumbnail"})
 
-    subtitle_langs = list(media.subtitle_langs)
-    if target.platform == Platform.BILIBILI and media.write_danmaku and "danmaku" not in subtitle_langs:
+    subtitle_langs = list(media.subtitle_langs) if media.write_subtitles else []
+    if target.platform == Platform.BILIBILI and not media.write_danmaku and "all" in subtitle_langs:
+        # yt-dlp's `all` also selects the Bilibili XML track. Keep that track
+        # opt-in so ordinary subtitle conversion never receives danmaku XML.
+        subtitle_langs = ["(?!danmaku$).*" if lang == "all" else lang for lang in subtitle_langs]
+    if with_danmaku and (subtitle_langs or not media.write_subtitles) and "danmaku" not in subtitle_langs:
         subtitle_langs.append("danmaku")
 
     video_home_dir = (
@@ -317,6 +384,7 @@ def build_download_opts(
 
     opts: dict[str, Any] = {
         "format": fmt,
+        "skip_download": not (media.write_video or media.write_audio),
         "format_sort": sort_order,
         "merge_output_format": media.container,
         "paths": paths_opt,
@@ -330,19 +398,19 @@ def build_download_opts(
         "simulate": simulate,
         "writeinfojson": media.write_info_json,
         "writethumbnail": media.write_thumbnail,
-        "writesubtitles": media.write_subtitles or (target.platform == Platform.BILIBILI and media.write_danmaku),
+        "writesubtitles": media.write_subtitles or with_danmaku,
         "writeautomaticsub": media.write_auto_subtitles and media.write_subtitles,
         "subtitleslangs": subtitle_langs,
         "postprocessors": postprocessors,
-        "match_filter": build_match_filter(target.filters, target.platform),
+        "match_filter": build_match_filter(target.filters, target.platform, on_filtered),
         "concurrent_fragment_downloads": target.rate_limit.concurrent_fragments,
         "sleep_interval": target.rate_limit.sleep_interval,
         "max_sleep_interval": target.rate_limit.max_sleep_interval,
     }
 
-    daterange = build_daterange(target.filters)
-    if daterange is not None:
-        opts["daterange"] = daterange
+    if media.write_audio and not media.write_video:
+        # Check for the final audio before fetching a combined stream.
+        opts["final_ext"] = "m4a"
 
     if archive_path is not None and not simulate:
         opts["download_archive"] = str(archive_path)

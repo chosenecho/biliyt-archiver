@@ -1,6 +1,6 @@
 [project]
 name = "biliyt"
-version = "0.1.0"
+version = "0.2.0"
 description = "Bilibili & YouTube creator archiver CLI: incremental video/subtitle sync, full dynamics/articles/curated comments archive, and SQLite FTS5 search."
 readme = "README.md"
 license = "MIT"
@@ -10,7 +10,7 @@ authors = [
 ]
 keywords = ["bilibili", "youtube", "yt-dlp", "archiver", "cli", "sqlite", "fts5"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
     "Intended Audience :: End Users/Desktop",
     "Intended Audience :: Developers",
@@ -20,6 +20,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Multimedia :: Video",
     "Topic :: System :: Archiving",
 ]
@@ -36,7 +37,7 @@ dependencies = [
 Homepage = "https://github.com/chosenecho/biliyt-archiver"
 Repository = "https://github.com/chosenecho/biliyt-archiver"
 Issues = "https://github.com/chosenecho/biliyt-archiver/issues"
-Changelog = "https://github.com/chosenecho/biliyt-archiver/blob/main/CHANGELOG.md"
+Changelog = "https://github.com/chosenecho/biliyt-archiver/releases"
 
 [project.scripts]
 biliyt = "biliyt.cli:app"
@@ -62,12 +63,17 @@ packages = ["src/biliyt"]
 include = [
     "/src",
     "/tests",
-    "/docs",
+    "/docs/assets/biliyt-logo.svg",
+    "/docs/benchmark-results.csv",
     "/README.md",
     "/LICENSE",
-    "/CHANGELOG.md",
+    "/PRD.md",
+    "/ARCHITECTURE.md",
+    "/DATA_CONTRACT.md",
+    "/AGENTS.md",
     "/config.example.yaml",
     "/pyproject.toml",
+    "/uv.lock",
 ]
 
 [tool.pytest.ini_options]

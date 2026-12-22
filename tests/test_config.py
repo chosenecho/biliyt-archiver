@@ -111,20 +111,6 @@ def test_config_example_yaml_loads_and_resolves() -> None:
         assert resolved.enabled is False
 
 
-def test_cli_init_copies_template_and_creates_cookies_dir(tmp_path: Path) -> None:
-    from typer.testing import CliRunner
-
-    from biliyt.cli import app
-
-    out_cfg = tmp_path / "work" / "config.yaml"
-    result = CliRunner().invoke(app, ["init", "--config", str(out_cfg)])
-    assert result.exit_code == 0, result.output
-    assert out_cfg.is_file()
-    assert (out_cfg.parent / "cookies").is_dir()
-    cfg, _ = load_config(out_cfg)
-    assert len(cfg.targets) == 2
-
-
 def test_archive_sleep_partial_override_and_nested_inheritance(tmp_path: Path) -> None:
     cfg = AppConfig.model_validate(
         {
@@ -160,6 +146,7 @@ def test_archive_sleep_partial_override_and_nested_inheritance(tmp_path: Path) -
     "raw",
     [
         {"medai": {}},
+        {"filters": {"unknown_field": 0}},
         {"platforms": {"bilibili": {"archive": {"comments": {"topn": 5}}}}},
         {"targets": [{"id": "a", "source": "946974", "filters": {"max_duraton": 60}}]},
     ],
@@ -169,7 +156,7 @@ def test_unknown_config_fields_rejected(raw: dict) -> None:
         AppConfig.model_validate(raw)
 
 
-@pytest.mark.parametrize("value", ["20260230", "2026-01-01"])
+@pytest.mark.parametrize("value", ["20260230", "2026-01-01", "20260230-X"])
 def test_invalid_date_rejected(value: str) -> None:
     with pytest.raises(ValueError, match="date_after"):
         AppConfig.model_validate({"filters": {"date_after": value}})

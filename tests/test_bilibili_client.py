@@ -78,17 +78,27 @@ def test_client_fetches_wbi_keys_and_signs_request() -> None:
 def test_client_raises_auth_error_on_minus_101() -> None:
     session = _FakeSession([_FakeResponse(payload={"code": -101, "message": "账号未登录"})])
     client = BilibiliWebClient(session=session, sleep_min=0.0, sleep_max=0.0, sleeper=lambda _: None)
-    with pytest.raises(BilibiliAuthError):
+    with pytest.raises(BilibiliAuthError, match="鉴权失败.*cookies"):
         client.get_relation_stat(23191782)
+    assert len(session.calls) == 1
 
 
-def test_client_circuit_breaker_trips_after_backoff_retry() -> None:
-    session = _FakeSession(
-        [
-            _FakeResponse(payload={"code": -352, "message": "风控校验失败"}),
-            _FakeResponse(payload={"code": -352, "message": "风控校验失败"}),
-        ]
-    )
+def test_client_recovers_after_transient_rate_limit() -> None:
+    session = _FakeSession([_FakeResponse(429), _FakeResponse(payload={"code": 0, "data": {"follower": 3}})])
+    sleeps = []
+    client = BilibiliWebClient(session=session, sleep_min=0, sleep_max=0, risk_backoff_seconds=5, sleeper=sleeps.append)
+    assert client.get_relation_stat(23191782)["follower"] == 3
+    assert not client.circuit_open and len(session.calls) == 2
+    assert sleeps == [5]
+
+
+@pytest.mark.parametrize("response", [
+    _FakeResponse(payload={"code": -352, "message": "风控校验失败"}),
+    _FakeResponse(412),
+    _FakeResponse(429),
+], ids=["api-352", "http-412", "http-429"])
+def test_client_circuit_breaker_trips_after_backoff_retry(response: _FakeResponse) -> None:
+    session = _FakeSession([response, response])
     sleeps: list[float] = []
     client = BilibiliWebClient(
         session=session,
@@ -97,13 +107,13 @@ def test_client_circuit_breaker_trips_after_backoff_retry() -> None:
         risk_backoff_seconds=5.0,
         sleeper=sleeps.append,
     )
-    with pytest.raises(BilibiliRiskControlError):
+    with pytest.raises(BilibiliRiskControlError, match="风控"):
         client.get_relation_stat(23191782)
 
     assert client.circuit_open is True
     assert 5.0 in sleeps
 
     # Subsequent calls fail fast without hitting network
-    with pytest.raises(BilibiliRiskControlError):
+    with pytest.raises(BilibiliRiskControlError, match="风控"):
         client.get_relation_stat(23191782)
     assert len(session.calls) == 2

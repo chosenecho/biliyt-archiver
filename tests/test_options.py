@@ -34,6 +34,11 @@ def test_build_format_options() -> None:
     assert "ext:mp4:m4a" in sort_order
 
 
+def test_audio_prefers_separate_stream_before_combined() -> None:
+    media = MediaConfig(write_audio=True, write_video=False)
+    assert build_format_options(media) == ("bestaudio/best", [])
+
+
 def test_detect_js_runtimes_prefers_deno_then_node(monkeypatch) -> None:
     monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/node" if name == "node" else None)
     assert detect_js_runtimes("auto") == {"node": {"path": "/usr/bin/node"}}
@@ -104,6 +109,29 @@ def test_evaluate_video_filters() -> None:
     )
 
 
+def test_download_filter_reports_only_rejections(tmp_path: Path) -> None:
+    cfg = AppConfig.model_validate({
+        "filters": {"date_after": "20240101", "include_keywords": ["Python"], "min_duration": 30},
+        "targets": [{"id": "y1", "source": "@mkbhd"}],
+    })
+    target = resolve_target(cfg, cfg.targets[0], tmp_path)
+    reasons = []
+    opts = build_download_opts(target, archive_path=None, on_filtered=reasons.append)
+    assert "daterange" not in opts
+    match = opts["match_filter"]
+    assert match({"title": "Intro"}, incomplete=True) is None
+    assert match({"tags": ["python"], "upload_date": "20240101"}) is None
+    assert reasons == []
+
+    keyword = match({"title": "Intro"})
+    date = match({"upload_date": "20231231"}, incomplete=True)
+    duration = match({"duration": 10}, incomplete=True)
+    assert "包含关键词" in keyword
+    assert "20231231" in date
+    assert "时长过短" in duration
+    assert reasons == [keyword, date, duration]
+
+
 def test_build_download_opts_bilibili_and_youtube(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/node" if name == "node" else None)
 
@@ -134,7 +162,8 @@ def test_build_download_opts_bilibili_and_youtube(tmp_path: Path, monkeypatch) -
     assert "proxy" not in b_opts
     pp_keys = [pp["key"] for pp in b_opts["postprocessors"]]
     assert "SponsorBlock" not in pp_keys
-    assert "FFmpegSubtitlesConvertor" in pp_keys
+    # Mixed tracks need the engine to detach XML before adding the converter.
+    assert "FFmpegSubtitlesConvertor" not in pp_keys
     assert "FFmpegThumbnailsConvertor" in pp_keys
     assert "FFmpegMetadata" in pp_keys
 
@@ -148,6 +177,26 @@ def test_build_download_opts_bilibili_and_youtube(tmp_path: Path, monkeypatch) -
     y_pp_keys = [pp["key"] for pp in y_opts["postprocessors"]]
     assert "SponsorBlock" in y_pp_keys
     assert "ModifyChapters" in y_pp_keys
+
+
+def test_subtitle_converter_remains_for_ordinary_downloads(tmp_path: Path) -> None:
+    cfg = AppConfig.model_validate({
+        "media": {
+            "write_subtitles": True,
+            "write_danmaku": False,
+            "subtitle_langs": ["zh"],
+            "subtitle_format": "vtt",
+        },
+        "targets": [{"id": "b1", "source": "946974"}],
+    })
+    target = resolve_target(cfg, cfg.targets[0], tmp_path)
+    opts = build_download_opts(target, archive_path=None)
+
+    assert {
+        "key": "FFmpegSubtitlesConvertor",
+        "format": "vtt",
+        "when": "before_dl",
+    } in opts["postprocessors"]
 
 
 def test_build_download_opts_sets_temp_dir(tmp_path: Path) -> None:
