@@ -636,11 +636,16 @@ class SyncEngine:
             for key in sorted(sidecar_ids or {video_id}):
                 archive.add(f"{target.platform.value} {key}")
 
+        if outputs:
+            info_files.extend(p for p in outputs if p.name.endswith(".info.json") and p not in info_files)
+            if media.write_info_json and not info_files and video_id:
+                info_files = self._find_video_info(target, video_id)
+
         # Recover each part independently using both old and newly written files.
         if restore and not subtitle_failure and not logger.errors:
             if outputs or self._already_saved(restore, existing):
                 try:
-                    self._restore_index(restore, existing, outputs)
+                    self._restore_index(restore, existing, outputs, info_files)
                 except Exception as exc:
                     return failed(f"已有文件恢复失败: {exc}")
                 self.state.append_archive_entries(restore.id, archive.added or [f"{restore.platform.value} {video_id}"])
@@ -649,10 +654,9 @@ class SyncEngine:
         if archive.added and (not sidecars_only or outputs):
             self.state.append_archive_entries(target.id, archive.added)
         if outputs:
-            info_files.extend(p for p in outputs if p.name.endswith(".info.json") and p not in info_files)
             try:
                 if media.write_info_json or info_files:
-                    self._index_downloaded_video(target, video_id, info_files=info_files)
+                    self._index_downloaded_video(target, info_files)
                 elif subs := [p for p in outputs if p.suffix.lower() in SUBS]:
                     from .db import ArchiveDB, index_subtitle_file
                     with self._db_lock, ArchiveDB(self.state.state_dir / "biliyt.db") as db:
@@ -673,28 +677,25 @@ class SyncEngine:
 
         return "filtered", "平台未提供所选内容或被过滤" if sidecars_only else "被过滤条件或日期区间跳过"
 
-    def _index_downloaded_video(
-        self,
-        target: ResolvedTarget,
-        video_id: str | None,
-        *,
-        info_files: list[Path] | None = None,
-    ) -> None:
-        """Best-effort SQLite index update for newly downloaded `.info.json` files."""
+    @staticmethod
+    def _find_video_info(target: ResolvedTarget, video_id: str) -> list[Path]:
+        """Fallback for downloaders that did not report their metadata paths."""
+        paths = []
+        for path in sorted(target.download_dir.rglob("*.info.json")):
+            if is_temporary(target, path):
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                item_id = str(data.get("id") or "")
+            except (OSError, ValueError, AttributeError):
+                continue
+            if item_id == video_id or item_id.startswith(f"{video_id}_p"):
+                paths.append(path)
+        return paths
+
+    def _index_downloaded_video(self, target: ResolvedTarget, paths: list[Path]) -> None:
         from .db import ArchiveDB, index_video_info_file
 
-        paths = [p for p in (info_files or []) if p.is_file()]
-        if not paths and video_id and target.download_dir.is_dir():
-            for path in sorted(target.download_dir.rglob("*.info.json")):
-                if is_temporary(target, path):
-                    continue
-                try:
-                    data = json.loads(path.read_text(encoding="utf-8"))
-                    item_id = str(data.get("id") or "")
-                except (OSError, ValueError, AttributeError):
-                    continue
-                if item_id == video_id or item_id.startswith(f"{video_id}_p"):
-                    paths.append(path)
         if not paths:
             return
         with self._db_lock:
@@ -894,10 +895,10 @@ class SyncEngine:
             missing.write_subtitles = False
         return not requested(missing, target.platform)
 
-    def _restore_index(self, target: ResolvedTarget, files: Files, outputs: set[Path]) -> None:
+    def _restore_index(self, target: ResolvedTarget, files: Files, outputs: set[Path], info_files: list[Path]) -> None:
         from .db import ArchiveDB, index_subtitle_file, index_video_info_file
 
-        infos = {p for p in outputs if p.name.endswith(".info.json")}
+        infos = set(info_files)
         if target.media.write_info_json and files.info:
             infos.add(files.info)
         subs = {p for p in files.subtitle_paths | outputs
