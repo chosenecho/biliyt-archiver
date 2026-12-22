@@ -391,7 +391,7 @@ def resolve_target(config: AppConfig, target: TargetConfig, base_dir: Path) -> R
     subdir = target.output_subdir or f"{target.platform.value}/{target.id}"
     download_dir = (download_root / subdir).resolve()
     state_dir = _resolve_path(config.paths.state_dir, base_dir)
-    temp_dir = _resolve_path(config.paths.temp_dir, base_dir) if config.paths.temp_dir else None
+    temp_dir = (base_dir / Path(config.paths.temp_dir).expanduser()).resolve() if config.paths.temp_dir else None
 
     url = normalize_target_url(target.source, target.platform, youtube_tab=target.youtube_tab)
     return ResolvedTarget(

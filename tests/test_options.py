@@ -109,6 +109,29 @@ def test_evaluate_video_filters() -> None:
     )
 
 
+def test_download_filter_reports_only_rejections(tmp_path: Path) -> None:
+    cfg = AppConfig.model_validate({
+        "filters": {"date_after": "20240101", "include_keywords": ["Python"], "min_duration": 30},
+        "targets": [{"id": "y1", "source": "@mkbhd"}],
+    })
+    target = resolve_target(cfg, cfg.targets[0], tmp_path)
+    reasons = []
+    opts = build_download_opts(target, archive_path=None, on_filtered=reasons.append)
+    assert "daterange" not in opts
+    match = opts["match_filter"]
+    assert match({"title": "Intro"}, incomplete=True) is None
+    assert match({"tags": ["python"], "upload_date": "20240101"}) is None
+    assert reasons == []
+
+    keyword = match({"title": "Intro"})
+    date = match({"upload_date": "20231231"}, incomplete=True)
+    duration = match({"duration": 10}, incomplete=True)
+    assert "包含关键词" in keyword
+    assert "20231231" in date
+    assert "时长过短" in duration
+    assert reasons == [keyword, date, duration]
+
+
 def test_build_download_opts_bilibili_and_youtube(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/node" if name == "node" else None)
 

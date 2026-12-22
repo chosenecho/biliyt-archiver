@@ -40,6 +40,11 @@ class Files:
     thumbnail: bool = False
     subtitles: dict[str, Path] = field(default_factory=dict)
     subtitle_paths: set[Path] = field(default_factory=set)
+    metadata_paths: list[Path] = field(default_factory=list)
+
+    def validate_owner(self, target: ResolvedTarget, key: str) -> None:
+        for path in self.metadata_paths:
+            ProtectOutputsPP._check_metadata(path, target.download_dir, key)
 
     def missing(self, media: MediaConfig) -> MediaConfig:
         known = {lang.casefold() for lang in self.subtitles}
@@ -282,7 +287,7 @@ class LocalFiles:
             stem, kind = _split(path)
             if kind in VIDEO | AUDIO | IMAGES or kind.startswith("sub:") or kind == ".info.json":
                 groups.setdefault((path.parent, stem), []).append((kind, path))
-        for (_, stem), paths in groups.items():
+        for (directory, stem), paths in groups.items():
             item_id = None
             if info := next((p for k, p in paths if k == ".info.json"), None):
                 try:
@@ -305,6 +310,8 @@ class LocalFiles:
                     self.unmatched += 1
                 continue
             files = self.files.setdefault(str(item_id), Files())
+            # Keep every group's sidecar path, even when a playlist was excluded above.
+            files.metadata_paths.append(directory / f"{stem}.info.json")
             files.info = info or files.info
             for kind, path in paths:
                 if kind in VIDEO:

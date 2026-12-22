@@ -576,6 +576,74 @@ def test_retry_does_not_restore_unselected_files(tmp_path, local_ydl, options):
     assert not result.failed and not state.read_archive_entries(t.id)
 
 
+@pytest.mark.parametrize("field,value", [("exclude_keywords", ["demo"]), ("date_after", "20260201")])
+def test_filtered_retry_never_marks_missing_language_complete(tmp_path, local_ydl, field, value):
+    t = target_for(tmp_path, write_subtitles=True, subtitle_langs=["zh", "en"])
+    t.download_dir.mkdir(parents=True)
+    stem = t.download_dir / "2026-01-01 - demo [BVdemo]"
+    stem.with_suffix(".zh.srt").write_bytes(b"Original")
+    state = StateStore(t.state_dir)
+    state.record_failure(target_id=t.id, platform="bilibili", url=local_ydl.feed[0]["url"],
+                         video_id="BVdemo", error="interrupted")
+    engine = SyncEngine(state, ydl_factory=local_ydl)
+    filtered = replace(t, filters=t.filters.model_copy(update={field: value}))
+    result, = engine.retry_failed({t.id: filtered})
+    assert result.filtered_out == 1 and not state.read_archive_entries(t.id)
+    assert not stem.with_suffix(".en.srt").exists()
+    assert engine.sync_target(t).downloaded == 1
+    assert stem.with_suffix(".en.srt").stat().st_size
+    assert stem.with_suffix(".zh.srt").read_bytes() == b"Original"
+
+
+@pytest.mark.parametrize("old", ["metadata", "subtitle"])
+def test_retry_indexes_existing_and_new_files(tmp_path, local_ydl, old):
+    t = target_for(tmp_path, write_subtitles=True, subtitle_langs=["zh", "en"],
+                   write_video=True, write_info_json=True)
+    t.download_dir.mkdir(parents=True)
+    path = t.download_dir / "old [BVdemo]"
+    if old == "metadata":
+        path = path.with_suffix(".info.json")
+        path.write_bytes(b'{"id":"BVdemo","title":"SavedOriginal"}')
+    else:
+        path = path.with_suffix(".zh.srt")
+        path.write_bytes(b"1\n00:00:00,000 --> 00:00:01,000\nSavedOriginal\n")
+    state = StateStore(t.state_dir)
+    state.record_failure(target_id=t.id, platform="bilibili", url=local_ydl.feed[0]["url"],
+                         video_id="BVdemo", error="interrupted")
+    result, = SyncEngine(state, ydl_factory=local_ydl).retry_failed({t.id: t})
+    assert result.downloaded == 1 and not state.load_failed()
+    assert state.read_archive_video_ids(t.id) == {"BVdemo"}
+    with ArchiveDB(t.state_dir / "biliyt.db") as db:
+        assert db.search("SavedOriginal")
+        assert any(h.local_path.endswith(".en.srt") for h in db.search("独立字幕en"))
+
+
+def test_retry_recovers_complete_part_when_sibling_fails(tmp_path, local_ydl):
+    t = target_for(tmp_path, write_subtitles=True, subtitle_langs=["zh"])
+    t.download_dir.mkdir(parents=True)
+    p1 = t.download_dir / "demo [BVdemo_p1].zh.srt"
+    p1.write_bytes(b"1\n00:00:00,000 --> 00:00:01,000\nFirstTrack\n")
+    base = local_ydl.feed[0]["url"]
+
+    class Parts(local_ydl):
+        def extract_info(self, source, *args, **kwargs):
+            return {"entries": [{"url": f"{base}?p={i}"} for i in (1, 2)]}
+
+        def download(self, urls):
+            assert urls == [base + "?p=2"]
+            raise yt_dlp.utils.DownloadError("P2 unavailable")
+
+    state = StateStore(t.state_dir)
+    state.record_failure(target_id=t.id, platform="bilibili", url=base, video_id="BVdemo", error="interrupted")
+    result, = SyncEngine(state, ydl_factory=Parts).retry_failed({t.id: t})
+    assert result.failed == 1
+    failure, = state.load_failed()
+    assert failure.url == base + "?p=2"
+    assert state.read_archive_video_ids(t.id) == {"BVdemo_p1"}
+    with ArchiveDB(t.state_dir / "biliyt.db") as db:
+        assert [h.local_path for h in db.search("FirstTrack")] == [p1.name]
+
+
 def test_retry_indexes_every_format_of_same_language(tmp_path, local_ydl):
     t = target_for(tmp_path, write_subtitles=True, subtitle_langs=["zh"], write_danmaku=True)
     t.download_dir.mkdir(parents=True)

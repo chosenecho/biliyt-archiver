@@ -91,6 +91,16 @@ def test_retry_restores_sidecars_without_rewriting_originals(sample, tmp_path, m
             assert [h.local_path for h in db.search(query)] == [f"videos/{stem.name}{suffix}"]
     assert {p: p.read_bytes() for p in stem.parent.iterdir()} == originals
 
+    # A later retry cannot use conflicting metadata as evidence of completion.
+    stem_info = Path(f"{stem}.info.json")
+    stem_info.write_bytes(b"{")
+    fresh = StateStore(tmp_path / "fresh")
+    fresh.record_failure(target_id=bili.id, platform="bilibili", video_id=vid,
+                         url="https://www.bilibili.com/video/BV17x411w7KC?p=1", error="interrupted")
+    result, = SyncEngine(fresh, ydl_factory=lambda _: pytest.fail("unexpected download")).retry_failed({bili.id: bili})
+    assert result.failed == 1 and fresh.load_failed() and not fresh.read_archive_entries(bili.id)
+    assert stem_info.read_bytes() == b"{"
+
 
 @pytest.mark.parametrize("metadata", [
     b'{"id":"BVdemo","duration":{"seconds":12}}',

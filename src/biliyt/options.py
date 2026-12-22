@@ -187,11 +187,21 @@ def evaluate_video_filters(
 def build_match_filter(
     filters: FilterConfig,
     platform: Platform,
+    on_filtered: Callable[[str], None] | None = None,
 ) -> Callable[..., str | None]:
     """Create a yt-dlp compatible `match_filter` callable."""
+    # yt-dlp checks its own daterange before calling match_filter, hiding the skip.
+    dates = build_daterange(filters)
 
     def _match_filter(info: dict[str, Any], *, incomplete: bool = False) -> str | None:
-        return evaluate_video_filters(info, filters, platform, incomplete=incomplete)
+        date = info.get("upload_date")
+        if dates is not None and date is not None and date not in dates:
+            reason = f"上传日期 {date} 不在范围 {dates} 内"
+        else:
+            reason = evaluate_video_filters(info, filters, platform, incomplete=incomplete)
+        if reason is not None and on_filtered is not None:
+            on_filtered(reason)
+        return reason
 
     return _match_filter
 
@@ -287,6 +297,7 @@ def build_download_opts(
     simulate: bool = False,
     progress_hooks: list[Callable[[dict[str, Any]], None]] | None = None,
     postprocessor_hooks: list[Callable[[dict[str, Any]], None]] | None = None,
+    on_filtered: Callable[[str], None] | None = None,
     logger: Any | None = None,
 ) -> dict[str, Any]:
     """Build complete yt-dlp options for downloading a single video or playlist item."""
@@ -391,7 +402,7 @@ def build_download_opts(
         "writeautomaticsub": media.write_auto_subtitles and media.write_subtitles,
         "subtitleslangs": subtitle_langs,
         "postprocessors": postprocessors,
-        "match_filter": build_match_filter(target.filters, target.platform),
+        "match_filter": build_match_filter(target.filters, target.platform, on_filtered),
         "concurrent_fragment_downloads": target.rate_limit.concurrent_fragments,
         "sleep_interval": target.rate_limit.sleep_interval,
         "max_sleep_interval": target.rate_limit.max_sleep_interval,
@@ -400,10 +411,6 @@ def build_download_opts(
     if media.write_audio and not media.write_video:
         # Check for the final audio before fetching a combined stream.
         opts["final_ext"] = "m4a"
-
-    daterange = build_daterange(target.filters)
-    if daterange is not None:
-        opts["daterange"] = daterange
 
     if archive_path is not None and not simulate:
         opts["download_archive"] = str(archive_path)

@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import closing
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -12,16 +11,17 @@ from typer.testing import CliRunner
 from biliyt.cli import app
 from biliyt.config import AppConfig, TargetConfig, resolve_target
 from biliyt.db import ArchiveDB, extract_srt_plain_text, index_subtitle_file, rebuild_target_from_disk
+from biliyt.outputs import LocalFiles
 from biliyt.platform import Platform
 from biliyt.state import StateStore
 
 
-def test_rebuild_excludes_only_configured_temp_tree(tmp_path: Path) -> None:
-    cfg = AppConfig(targets=[TargetConfig(id="demo", source="42")])
+def test_scans_exclude_only_configured_temp_tree(tmp_path: Path) -> None:
+    cfg = AppConfig(targets=[TargetConfig(id="demo", source="42", output_subdir="demo")])
+    cfg.paths.temp_dir = str(tmp_path / "downloads/demo/parts/../staging/parts")
     target = resolve_target(cfg, cfg.targets[0], tmp_path)
     root = target.download_dir
     temp = root / "staging" / "parts"
-    target = replace(target, temp_dir=temp)
     for folder in (temp, temp / "nested", root / "finished" / "parts"):
         folder.mkdir(parents=True)
         (folder / "A.info.json").write_text('{"id":"A","aid":42}', encoding="utf-8")
@@ -30,6 +30,8 @@ def test_rebuild_excludes_only_configured_temp_tree(tmp_path: Path) -> None:
         bundle = {"oid": "42", "top": [{"rpid": 1, "content": {"message": "评论内容"}}]}
         (folder / "A.comments.json").write_text(json.dumps(bundle), encoding="utf-8")
     (temp / "orphan.comments.json").write_text("{", encoding="utf-8")
+    local = LocalFiles(target, set())
+    assert local.files["A"].subtitle_paths == {root / "finished/parts/A.zh.srt"}
     with ArchiveDB(target.state_dir / "biliyt.db") as db:
         errors = []
         counts = rebuild_target_from_disk(db, target, errors=errors)

@@ -43,6 +43,7 @@ class ProbeEntry:
 class _PlannedEntry(ProbeEntry):
     parts: list[tuple[str, str, Files]] = field(default_factory=list)
     plan_error: str = ""
+    retry: bool = False
 
 
 @dataclass
@@ -359,7 +360,8 @@ class SyncEngine:
             files = local.files.get(key, Files())
             missing = files.missing(target.media)
             needs = requested(missing, target.platform)
-            if needs:
+            # On retry, even a complete part can need index and progress recovery.
+            if needs or (item.retry and requested(target.media, target.platform)):
                 url = f"{item.url.split('?')[0]}?p={number}" if number else item.url
                 if files.video and missing.write_audio:
                     try:
@@ -432,6 +434,7 @@ class SyncEngine:
             media = files.missing(target.media)
             outcome, detail = self._download_single(
                 replace(target, media=media), url, video_id=key, title=item.title, existing=files,
+                restore=target if item.retry and files.metadata_paths else None,
             )
             if outcome == "failed":
                 errors.append(detail)
@@ -454,6 +457,7 @@ class SyncEngine:
         video_id: str | None = None,
         title: str | None = None,
         existing: Files | None = None,
+        restore: ResolvedTarget | None = None,
     ) -> tuple[Literal["downloaded", "filtered", "archived", "failed"], str]:
         """Download one candidate URL. Returns `(outcome, detail)` where outcome in {'downloaded','filtered','archived','failed'}."""
         target.download_dir.mkdir(parents=True, exist_ok=True)
@@ -558,6 +562,11 @@ class SyncEngine:
             if sidecars_only and len(outputs) > previous and info.get("id"):
                 sidecar_ids.add(str(info["id"]))
 
+        if restore:
+            try:
+                existing.validate_owner(restore, video_id)
+            except (OSError, RuntimeError) as exc:
+                return failed(str(exc))
         media = target.media
         if existing and existing.video and media.write_audio:
             from .media import extract_audio
@@ -568,9 +577,10 @@ class SyncEngine:
             media = media.model_copy(update={"write_audio": False})
             target = replace(target, media=media)
 
+        filtered = []
         opts = build_download_opts(
             target, archive_path=None, simulate=False, progress_hooks=[_progress_hook],
-            postprocessor_hooks=[collect], logger=logger,
+            postprocessor_hooks=[collect], on_filtered=filtered.append, logger=logger,
         )
         sidecars_only = bool(opts.get("skip_download"))
         opts["download_archive"] = archive
@@ -603,6 +613,19 @@ class SyncEngine:
             if completed:
                 self.state.append_archive_entries(target.id, completed)
             return failed(str(exc))
+
+        if filtered and (restore or not outputs) and not subtitle_failure and not logger.errors:
+            return "filtered", filtered[-1]
+
+        # Recover each part independently using both old and newly written files.
+        if restore and not filtered and not subtitle_failure and not logger.errors:
+            if outputs or self._already_saved(restore, existing):
+                try:
+                    self._restore_index(restore, existing, outputs)
+                except Exception as exc:
+                    return failed(f"已有文件恢复失败: {exc}")
+                self.state.append_archive_entries(restore.id, [f"{restore.platform.value} {video_id}"])
+                return ("downloaded", "ok") if outputs else ("archived", "已恢复归档进度")
 
         # Sidecar-only downloads can finish without media progress or an archive event.
         if sidecars_only and outputs and video_id and not archive.added:
@@ -844,37 +867,35 @@ class SyncEngine:
 
         return summary
 
-    def _recover_existing(self, target: ResolvedTarget, item: _PlannedEntry, local: LocalFiles) -> None:
-        """Restore progress only after indexing completed files from the retry scan."""
-        if not item.video_id or item.status == "filtered" or not requested(target.media, target.platform):
-            return
+    @staticmethod
+    def _already_saved(target: ResolvedTarget, files: Files) -> bool:
+        missing = files.missing(target.media)
+        if missing.write_subtitles:
+            # Unavailable extra languages are optional when a selected track exists.
+            if not yt_dlp.utils.orderedSet_from_options(
+                target.media.subtitle_langs, {"all": files.subtitles.keys() - {"danmaku"}}, use_regex=True,
+            ):
+                return False
+            missing.write_subtitles = False
+        return not requested(missing, target.platform)
+
+    def _restore_index(self, target: ResolvedTarget, files: Files, outputs: set[Path]) -> None:
         from .db import ArchiveDB, index_subtitle_file, index_video_info_file
 
-        for key, _ in local.candidates(item.video_id, None):
-            files = local.files.get(key)
-            if not files:
-                continue
-            missing = files.missing(target.media)
-            # A clean retry may find no further languages on the platform.
-            if missing.write_subtitles:
-                languages = files.subtitles.keys() - {"danmaku"}
-                if not yt_dlp.utils.orderedSet_from_options(
-                    target.media.subtitle_langs, {"all": languages}, use_regex=True,
-                ):
-                    continue
-                missing.write_subtitles = False
-            if requested(missing, target.platform):
-                continue
-            info = files.info if target.media.write_info_json else None
-            subs = sorted(p for p in files.subtitle_paths if p.suffix.lower() in {".srt", ".vtt"})
-            if info or (target.media.write_subtitles and subs):
-                with self._db_lock, ArchiveDB(self.state.state_dir / "biliyt.db") as db:
-                    if info and not index_video_info_file(db, target, info):
-                        raise OSError(f"无法恢复元数据索引: {info.name}")
-                    for path in subs:
-                        if not index_subtitle_file(db, target, path):
-                            raise OSError(f"无法恢复字幕索引: {path.name}")
-            self.state.append_archive_entries(target.id, [f"{target.platform.value} {key}"])
+        infos = {p for p in outputs if p.name.endswith(".info.json")}
+        if target.media.write_info_json and files.info:
+            infos.add(files.info)
+        subs = {p for p in files.subtitle_paths | outputs
+                if target.media.write_subtitles and p.suffix.lower() in {".srt", ".vtt"}}
+        if not infos and not subs:
+            return
+        with self._db_lock, ArchiveDB(self.state.state_dir / "biliyt.db") as db:
+            for info in sorted(infos):
+                if not index_video_info_file(db, target, info):
+                    raise OSError(f"无法恢复元数据索引: {info.name}")
+            for path in sorted(subs):
+                if not index_subtitle_file(db, target, path):
+                    raise OSError(f"无法恢复字幕索引: {path.name}")
 
     def retry_failed(
         self,
@@ -919,7 +940,7 @@ class SyncEngine:
                 if rec.item_type == "video":
                     if local is None:
                         local = LocalFiles(target, self.state.read_archive_video_ids(tid))
-                    item = _PlannedEntry(rec.url, rec.video_id, rec.title or "", "pending")
+                    item = _PlannedEntry(rec.url, rec.video_id, rec.title or "", "pending", retry=True)
                     self._plan_files(target, item, local, check_single=True)
                     if item.status == "filtered":
                         outcome, detail = "filtered", item.reason
@@ -928,16 +949,7 @@ class SyncEngine:
                     else:
                         outcome, detail = self._sync_item(target, item)
                     if outcome != "failed":
-                        try:
-                            self._recover_existing(target, item, local)
-                        except Exception as exc:
-                            outcome, detail = "failed", f"已有文件恢复失败: {exc}"
-                            self.state.record_failure(
-                                target_id=tid, platform=target.platform.value, url=rec.url,
-                                video_id=rec.video_id, title=rec.title, error=detail,
-                            )
-                        else:
-                            self.state.remove_failure(tid, rec.url, item_type="video")
+                        self.state.remove_failure(tid, rec.url, item_type="video")
                 else:
                     outcome, detail = self.bili_archiver.retry_failed_item(target, rec)
                 if outcome == "downloaded":

@@ -90,6 +90,46 @@ def test_audio_repair_preserves_conflicting_metadata(tmp_path, local_ydl, sample
     check_failure(retry, 2)
 
 
+@pytest.mark.parametrize("metadata", ["{", '{"id":"BVdemo","_type":"playlist"}', '{"id":"BVother"}'])
+def test_video_only_retry_preserves_conflicting_metadata(tmp_path, local_ydl, metadata):
+    target = target_for(tmp_path, source="@demo", write_video=True)
+    target.download_dir.mkdir(parents=True)
+    video = target.download_dir / (STEM + ".mp4")
+    video.write_bytes(b"saved video")
+    info = video.with_suffix(".info.json")
+    info.write_text(metadata, encoding="utf-8")
+    originals = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in (video, info)}
+    state = StateStore(target.state_dir)
+    state.record_failure(target_id=target.id, platform=target.platform.value, url=local_ydl.feed[0]["url"],
+                         video_id="BVdemo", error="interrupted")
+    engine = SyncEngine(state, ydl_factory=local_ydl)
+    retry, = engine.retry_failed({target.id: target})
+    assert retry.failed == 1 and not retry.downloaded, retry.errors
+    assert not state.read_archive_video_ids(target.id)
+    failure, = state.load_failed()
+    assert failure.video_id == "BVdemo" and failure.attempts == 2
+    assert "元数据归属冲突" in failure.error
+    for path, original in originals.items():
+        assert (path.read_bytes(), path.stat().st_mtime_ns) == original
+
+
+def test_video_only_retry_uses_metadata_for_title_template(tmp_path, local_ydl):
+    target = replace(target_for(tmp_path, source="@demo", write_video=True),
+                     filename_template="%(title)s.%(ext)s")
+    target.download_dir.mkdir(parents=True)
+    video = target.download_dir / "demo [another].mp4"
+    video.write_bytes(b"saved video")
+    video.with_suffix(".info.json").write_text('{"id":"BVdemo"}', encoding="utf-8")
+    state = StateStore(target.state_dir)
+    state.record_failure(target_id=target.id, platform=target.platform.value, url=local_ydl.feed[0]["url"],
+                         video_id="BVdemo", error="interrupted")
+    engine = SyncEngine(state, ydl_factory=local_ydl)
+    retry, = engine.retry_failed({target.id: target})
+    assert not retry.failed and not state.load_failed()
+    assert state.read_archive_video_ids(target.id) == {"BVdemo"}
+    assert not local_ydl.calls
+
+
 def test_local_files_keeps_each_subtitle_format(tmp_path):
     target = target_for(tmp_path)
     target.download_dir.mkdir(parents=True)
