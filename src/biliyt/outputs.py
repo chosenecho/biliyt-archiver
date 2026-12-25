@@ -286,7 +286,13 @@ class LocalFiles:
         for path in target.download_dir.rglob("*"):
             if is_temporary(target, path):
                 continue
-            if path.relative_to(target.download_dir).parts[0] in {"profile", "articles", "dynamics", "favorites", "comments"}:
+            # Custom media templates can share a top-level folder with Bilibili exports.
+            # Exclude only generated image assets, never an entire media subtree.
+            parts = path.relative_to(target.download_dir).parts
+            if path.suffix.lower() in IMAGES and (
+                parts[:2] == ("profile", "assets")
+                or (len(parts) >= 4 and parts[0] in {"articles", "dynamics"} and parts[2] == "images")
+            ):
                 continue
             if not path.is_file() or not path.stat().st_size:
                 continue

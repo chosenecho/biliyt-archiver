@@ -13,16 +13,21 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .bilibili.identifiers import bv_to_av
-from .bilibili.render import format_unix_date, format_unix_ts
+from .bilibili.identifiers import bv_to_av, reply_involves_up
+from .bilibili.render import (
+    format_unix_date,
+    format_unix_ts,
+    render_legacy_html_markdown,
+    render_opus_body_markdown,
+)
 from .config import ResolvedTarget
 from .outputs import is_temporary
 from .platform import Platform, extract_bilibili_uid, is_playlist
 
 SCHEMA_VERSION = 2
 
-_SRT_INDEX_RE = re.compile(r"^\d+$")
-_SRT_TIME_RE = re.compile(r"^\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}")
+_CUE_TIME = r"(?:\d{2,}:)?\d{2}:\d{2}[,.]\d{3}"
+_CUE_LINE = re.compile(rf"^{_CUE_TIME}\s*-->\s*{_CUE_TIME}")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _MD_SYNTAX_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)|\[([^\]]+)\]\([^)]*\)|[#>*`~_-]{2,}")
 
@@ -265,13 +270,35 @@ def extract_srt_plain_text(srt_path: Path) -> str:
     """Strip SRT indices, timestamps, and duplicate lines into clean searchable plain text."""
     if not srt_path.exists():
         return ""
+    text = srt_path.read_text(encoding="utf-8-sig", errors="ignore")
+    vtt = srt_path.suffix.lower() == ".vtt" or text.startswith("WEBVTT")
     lines: list[str] = []
     last_line = ""
-    for raw_line in srt_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+    raw = text.splitlines()
+    block_start = True
+    skip_block = False
+    in_header = vtt and text.startswith("WEBVTT")
+    for i, raw_line in enumerate(raw):
         line = raw_line.strip()
-        if not line or _SRT_INDEX_RE.match(line) or _SRT_TIME_RE.match(line):
+        if not line:
+            block_start, skip_block, in_header = True, False, False
             continue
-        if line.upper().startswith("WEBVTT"):
+        if block_start and vtt and re.match(r"^(NOTE|STYLE|REGION)(?:\s|$)", line):
+            skip_block = True
+        if skip_block:
+            continue
+        first = block_start
+        block_start = False
+        if _CUE_LINE.match(line):
+            in_header = False
+            continue
+        if in_header:
+            if i == 0 or line.startswith(("Kind:", "Language:", "X-TIMESTAMP-MAP=")):
+                continue
+            # Some legacy tracks have only WEBVTT followed by bare text.
+            in_header = False
+            first = True
+        if first and (vtt or line.isdigit()) and i + 1 < len(raw) and _CUE_LINE.match(raw[i + 1].strip()):
             continue
         cleaned = _HTML_TAG_RE.sub("", line).strip()
         if not cleaned or cleaned == last_line:
@@ -291,6 +318,29 @@ def _markdown_to_plain_text(md: str) -> str:
     text = re.sub(r"^\s*>\s?", "", text, flags=re.MULTILINE)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
+
+
+def _article_plain_text(payload: dict[str, Any], markdown: str, summary: str) -> str:
+    text = _markdown_to_plain_text(markdown)
+    if text:
+        return text
+    view = payload.get("view")
+    if not isinstance(view, dict):
+        view = {}
+    for opus in (payload.get("opus_detail"), view.get("opus")):
+        if isinstance(opus, dict):
+            try:
+                text = _markdown_to_plain_text(render_opus_body_markdown(opus))
+            except (AttributeError, TypeError, ValueError):
+                continue  # Unknown platform nodes must not hide the HTML or summary.
+            if text:
+                return text
+    for html in (payload.get("html_text"), view.get("content")):
+        if isinstance(html, str) and html.strip():
+            text = _markdown_to_plain_text(render_legacy_html_markdown(html))
+            if text:
+                return text
+    return summary
 
 
 def _extract_dynamic_plain_text(item: dict[str, Any]) -> tuple[str, str | None, str]:
@@ -587,7 +637,7 @@ class ArchiveDB:
             return
         aid = info.get("aid")
         if not aid and platform == Platform.BILIBILI.value:
-            aid = bv_to_av(video_id)
+            aid = bv_to_av(str(info.get("bvid") or video_id))
         title = str(info.get("title") or video_id)
         desc = str(info.get("description") or "")
         upload_date = _normalize_upload_date(info.get("upload_date"))
@@ -778,7 +828,7 @@ class ArchiveDB:
         pub_ts = meta.get("publish_time")
         published_at = format_unix_ts(pub_ts) if pub_ts else "unknown"
         summary = str(meta.get("summary") or "")
-        plain_text = _markdown_to_plain_text(markdown_content) or summary
+        plain_text = _article_plain_text(payload, markdown_content, summary)
         stats = meta.get("stats") or {}
         url = f"https://www.bilibili.com/read/cv{cv_id}"
 
@@ -893,13 +943,35 @@ class ArchiveDB:
             return 0
 
         with self._conn:
+            # Earlier standalone bundles were indexed with an empty carrier kind.
+            # Only merge rows also present in this snapshot and the same comment section.
+            legacy = {}
+            if carrier_kind:
+                legacy = {
+                    row["rpid"]: row for row in self._conn.execute(
+                        "SELECT id,rpid,is_pinned,has_up_reply FROM comments "
+                        "WHERE target_id=? AND carrier_kind='' AND oid=? AND rtype=?",
+                        (target_id, oid, rtype),
+                    )
+                }
             for rpid, (reply, root_rpid) in flattened.items():
                 member = reply.get("member") or {}
                 author_mid = str(member.get("mid") or "")
                 author_name = str(member.get("uname") or "")
                 is_up = 1 if (up_str is not None and author_mid == up_str) else 0
                 is_pinned = 1 if rpid in pinned_ids else 0
-                has_up_reply = 1 if (rpid in up_replied_ids or (reply.get("up_action") or {}).get("reply")) else 0
+                has_up_reply = int(
+                    rpid in up_replied_ids or reply_involves_up(reply, up_uid if root_rpid is None else None)
+                )
+                if rpid in legacy:
+                    old = legacy[rpid]
+                    is_pinned = max(is_pinned, old["is_pinned"])
+                    has_up_reply = max(has_up_reply, old["has_up_reply"])
+                    self._conn.execute("DELETE FROM comments WHERE id=?", (old["id"],))
+                    self._conn.execute(
+                        "DELETE FROM search_fts WHERE target_id=? AND kind='comment' AND item_id=?",
+                        (target_id, f":{oid}:{rpid}"),
+                    )
                 content = str((reply.get("content") or {}).get("message") or "").strip()
                 ctime = reply.get("ctime")
                 published_at = format_unix_ts(ctime) if ctime else "unknown"
@@ -1355,6 +1427,8 @@ def _index_comment_bundle(
     rtype = int(bundle.get("type") or default_rtype or 1)
     if not oid:
         return 0
+    if not carrier_kind and bundle.get("type"):
+        carrier_kind = {1: "video", 12: "article", 11: "dynamic", 17: "dynamic"}.get(rtype, "")
     return db.upsert_comments(
         target_id=target.id,
         carrier_kind=str(bundle.get("carrier_kind") or carrier_kind),
@@ -1378,6 +1452,16 @@ def rebuild_target_from_disk(
         return counts
 
     up_uid = extract_bilibili_uid(target.source)
+
+    def image_paths(folder: Path) -> list[str]:
+        images = folder / "images"
+        if is_temporary(target, images) or not images.is_dir():
+            return []
+        return [
+            path.relative_to(root).as_posix() for path in sorted(images.iterdir())
+            if path.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".avif", ".gif"}
+            and path.is_file() and path.stat().st_size
+        ]
 
     def archive_files(directory: Path, pattern: str) -> list[Path]:
         return sorted(p for p in directory.glob(pattern) if not is_temporary(target, p))
@@ -1438,7 +1522,7 @@ def rebuild_target_from_disk(
             try:
                 info = json.loads(info_file.read_text(encoding="utf-8"))
                 vid = str(info.get("id") or info.get("display_id") or "")
-                aid = str(info.get("aid") or bv_to_av(vid) or "")
+                aid = str(info.get("aid") or bv_to_av(str(info.get("bvid") or vid)) or "")
                 attempted_comments.add(comments_file)
                 counts["comments"] += _index_comment_bundle(
                     db,
@@ -1464,17 +1548,11 @@ def rebuild_target_from_disk(
                 dyn_id = str(item.get("id_str") or "")
                 md_file = dyn_file.with_name("dynamic.md")
                 md_text = md_file.read_text(encoding="utf-8") if md_file.is_file() else ""
-                img_dir = dyn_file.parent / "images"
-                images = (
-                    [_rel_posix(p, root) for p in sorted(img_dir.iterdir()) if p.is_file()]
-                    if not is_temporary(target, img_dir) and img_dir.is_dir()
-                    else []
-                )
                 db.upsert_dynamic(
                     target_id=target.id,
                     item=item,
                     markdown_content=md_text,
-                    images_relpaths=[p for p in images if p],
+                    images_relpaths=image_paths(dyn_file.parent),
                     folder_relpath=_rel_posix(dyn_file.parent, root),
                 )
                 counts["dynamics"] += 1
@@ -1510,17 +1588,11 @@ def rebuild_target_from_disk(
                 cv_id = str(payload.get("cv_id") or meta.get("id") or "")
                 md_file = art_file.with_name("article.md")
                 md_text = md_file.read_text(encoding="utf-8") if md_file.is_file() else ""
-                img_dir = art_file.parent / "images"
-                images = (
-                    [_rel_posix(p, root) for p in sorted(img_dir.iterdir()) if p.is_file()]
-                    if not is_temporary(target, img_dir) and img_dir.is_dir()
-                    else []
-                )
                 db.upsert_article(
                     target_id=target.id,
                     payload=payload,
                     markdown_content=md_text,
-                    images_relpaths=[p for p in images if p],
+                    images_relpaths=image_paths(art_file.parent),
                     folder_relpath=_rel_posix(art_file.parent, root),
                 )
                 counts["articles"] += 1
