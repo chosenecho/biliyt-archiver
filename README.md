@@ -8,7 +8,7 @@
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-22C55E)](LICENSE)
-[![Version: v0.2.1](https://img.shields.io/badge/version-v0.2.1-16803C)](https://github.com/chosenecho/biliyt-archiver/releases)
+[![Version: v0.2.2](https://img.shields.io/badge/version-v0.2.2-16803C)](https://github.com/chosenecho/biliyt-archiver/releases)
 
 ## 快速开始
 
@@ -32,7 +32,7 @@ biliyt check
 ```
 
 > [!NOTE]
-> - **本地安装包**可用 `uv tool install ./biliyt-0.2.1-py3-none-any.whl` 安装。首次安装仍需下载依赖或准备好本地缓存。
+> - **本地安装包**可用 `uv tool install ./biliyt-0.2.2-py3-none-any.whl` 安装。首次安装仍需下载依赖或准备好本地缓存。
 > - **源码模式**：克隆仓库后执行 `uv sync`，用 `uv run biliyt <子命令>` 运行。
 
 ### 配置与同步流程
