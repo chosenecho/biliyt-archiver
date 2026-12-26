@@ -330,6 +330,13 @@ class BilibiliWebClient:
             referer=f"https://space.bilibili.com/{uid}/channel/collectiondetail",
         )
 
+    def get_video_view(self, bvid: str) -> dict[str, Any]:
+        return self.get_json(
+            "https://api.bilibili.com/x/web-interface/view",
+            params={"bvid": bvid}, signed=False,
+            referer=f"https://www.bilibili.com/video/{bvid}",
+        )
+
     def get_videos_page(self, uid: int, *, pn: int = 1, ps: int = 30) -> dict[str, Any]:
         return self.get_json(
             "https://api.bilibili.com/x/space/wbi/arc/search",

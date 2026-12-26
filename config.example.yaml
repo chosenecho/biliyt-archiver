@@ -108,6 +108,7 @@ platforms:
       # grouped: 视频额外归入 videos/ 子目录
       layout: "flat"
       profile: false
+      # sync --refresh-existing 即使 videos 为 false 也刷新 recent_limit 内已有的视频元数据
       videos: true
       dynamics: false
       articles: false
