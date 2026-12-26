@@ -348,6 +348,33 @@ def _make_target(tmp_path: Path) -> Any:
     return resolve_target(cfg, cfg.targets[0], tmp_path)
 
 
+def test_closed_comment_retry_and_error_isolation(tmp_path: Path) -> None:
+    class Client(_FakeBilibiliClient):
+        code = 12003
+
+        def get_replies_main_page(self, **kwargs):
+            raise BilibiliApiError("评论接口返回错误", code=self.code)
+
+    target = _make_target(tmp_path)
+    target.archive.comments.targets = ["videos"]
+    target.download_dir.mkdir(parents=True)
+    (target.download_dir / "v.info.json").write_text('{"id":"BV17x411w7KC"}')
+    state = StateStore(target.state_dir)
+    client = Client()
+    archiver = BilibiliArchiver(state, client_factory=lambda _: client)
+    engine = SyncEngine(state, bili_archiver=archiver)
+    summary = engine.sync_target(target, only={"comments"})
+    assert summary.failed == 1 and len(state.load_failed()) == 1
+    client.code = 12061
+    [result] = engine.retry_failed({target.id: target})
+    assert (result.failed, result.downloaded, result.filtered_out) == (0, 0, 1)
+    assert not state.load_failed()
+    summary = engine.sync_target(target, only={"comments"})
+    assert summary.module_stats["comments"]["closed"] == 1
+    assert summary.filtered_out == 1 and not summary.failed and not summary.errors
+    assert not state.load_failed()
+
+
 def test_archive_config_three_layer_merge(tmp_path: Path) -> None:
     cfg = AppConfig(
         platforms={

@@ -876,6 +876,7 @@ class SyncEngine:
             for mod_name, mod_stats in ext_results.items():
                 summary.module_stats[mod_name] = mod_stats.to_dict()
                 summary.discovered += mod_stats.discovered
+                summary.filtered_out += mod_stats.closed
                 summary.already_archived += mod_stats.already_archived
                 summary.downloaded += mod_stats.saved
                 summary.failed += mod_stats.failed

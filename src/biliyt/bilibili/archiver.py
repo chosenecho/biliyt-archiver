@@ -116,6 +116,7 @@ class ExtendedModuleStats:
     saved: int = 0
     failed: int = 0
     errors: list[str] = field(default_factory=list)
+    closed: int = 0
 
     def to_dict(self) -> dict[str, int]:
         return {
@@ -123,6 +124,7 @@ class ExtendedModuleStats:
             "already_archived": self.already_archived,
             "saved": self.saved,
             "failed": self.failed,
+            **({"closed": self.closed} if self.closed else {}),
         }
 
 
@@ -1247,18 +1249,29 @@ class BilibiliArchiver:
 
     def _save_comments(
         self, target: ResolvedTarget, client: BilibiliWebClient, uid: int, carrier: _CommentCarrier,
-    ) -> str:
+    ) -> str | None:
+        """Return the saved timestamp, or None for a confirmed closed section."""
         ccfg = target.archive.comments
-        bundle = self.fetch_curated_comments(
-            client,
-            oid=carrier.oid,
-            rtype=carrier.rtype,
-            up_uid=uid,
-            top_n=ccfg.top_n,
-            include_pinned=ccfg.include_pinned,
-            include_up_replies=ccfg.include_up_replies,
-            max_sub_replies_per_root=ccfg.max_sub_replies_per_root,
-        )
+        try:
+            bundle = self.fetch_curated_comments(
+                client,
+                oid=carrier.oid,
+                rtype=carrier.rtype,
+                up_uid=uid,
+                top_n=ccfg.top_n,
+                include_pinned=ccfg.include_pinned,
+                include_up_replies=ccfg.include_up_replies,
+                max_sub_replies_per_root=ccfg.max_sub_replies_per_root,
+            )
+        except (BilibiliRiskControlError, BilibiliAuthError):
+            raise
+        except BilibiliApiError as exc:
+            if exc.code not in {12061, 12002}:
+                raise
+            # No empty snapshots or success markers. A future sync may see it reopen.
+            self.state.remove_failure(target.id, carrier.source_url, item_type="comment")
+            self._emit("comment_closed", target=target, key=carrier.archive_key, code=exc.code)
+            return None
         kind = carrier.kind.removesuffix("s")
         if kind not in {"video", "dynamic", "article"}:
             kind = {1: "video", 12: "article"}.get(carrier.rtype, "dynamic")
@@ -1359,7 +1372,11 @@ class BilibiliArchiver:
                         rtype=carrier.rtype, bundle=bundle, up_uid=bundle.get("up_uid") or uid,
                     ))
                 else:
-                    archived_meta[carrier.archive_key] = self._save_comments(target, client, uid, carrier)
+                    fetched = self._save_comments(target, client, uid, carrier)
+                    if fetched is None:
+                        stats.closed += 1
+                        continue
+                    archived_meta[carrier.archive_key] = fetched
                 stats.saved += 1
             except (BilibiliRiskControlError, BilibiliAuthError) as exc:
                 self._emit("ext_module_done", target=target, module="comments", stats=stats)
@@ -1491,7 +1508,8 @@ class BilibiliArchiver:
                         kind=kind, oid=oid, rtype=rtype, title=title, json_path=json_path,
                         md_path=md_path, archive_key=archive_key, source_url=record.url,
                     )
-                    self._save_comments(target, client, uid, carrier)
+                    if self._save_comments(target, client, uid, carrier) is None:
+                        return "filtered", "评论区已关闭，已移出失败队列"
                     return "downloaded", ""
 
                 image_source = (record.extra or {}).get("image_source")

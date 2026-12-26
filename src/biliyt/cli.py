@@ -343,6 +343,8 @@ def sync(
                 console.print(f"      [red]✗ 重试仍失败: {payload['detail']}[/red]")
         elif event == "target_error":
             console.print(f"    [red]✗ 目标解析失败: {payload['error']}[/red]")
+        elif event == "comment_closed":
+            console.print(f"      评论区已关闭 {rich_escape(payload['key'])}（{payload['code']}）")
         elif event == "ext_index_warning":
             console.print(f"      [yellow]索引待修复: {rich_escape(str(payload['error']))}[/yellow]")
         elif event == "ext_module_start":
@@ -352,6 +354,7 @@ def sync(
             console.print(
                 f"      发现 {st.discovered} | 已归档 {st.already_archived} | "
                 f"新增 [green]{st.saved}[/green] | 失败 [red]{st.failed}[/red]"
+                + (f" | 评论区已关闭 {st.closed}" if st.closed else "")
             )
             for err in st.errors[:3]:
                 console.print(f"      [red]! {err}[/red]")
@@ -436,6 +439,7 @@ def sync(
         mod_table.add_column("发现", justify="right")
         mod_table.add_column("已归档", justify="right", style="dim")
         mod_table.add_column("新增保存", justify="right", style="green")
+        mod_table.add_column("已关闭", justify="right")
         mod_table.add_column("失败", justify="right", style="red")
         for s in summaries:
             for mod_name, ms in s.module_stats.items():
@@ -445,6 +449,7 @@ def sync(
                     str(ms.get("discovered", 0)),
                     str(ms.get("already_archived", 0)),
                     str(ms.get("saved", 0)),
+                    str(ms.get("closed", 0)),
                     str(ms.get("failed", 0)),
                 )
         console.print(mod_table)

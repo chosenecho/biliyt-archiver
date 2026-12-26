@@ -9,6 +9,7 @@ import pytest
 from contract import SampleClient, generate, targets, verify
 
 from biliyt.bilibili.archiver import BilibiliArchiver
+from biliyt.bilibili.client import BilibiliApiError
 from biliyt.db import ArchiveDB, extract_srt_plain_text, rebuild_target_from_disk
 from biliyt.downloader import SyncEngine
 from biliyt.outputs import LocalFiles
@@ -444,6 +445,37 @@ def test_full_renders_missing_markdown_from_existing_json(tmp_path, module):
     assert stats.saved == 1 and not stats.failed
     assert md.read_text("utf-8") == expected.decode().replace("\r\n", "\n")
     assert (post.read_bytes(), post.stat().st_mtime_ns) == original
+
+
+@pytest.mark.parametrize("code", [12061, 12002])
+def test_closed_comment_preserves_snapshot_and_can_reopen(tmp_path, code):
+    target, _ = targets(tmp_path / "downloads", tmp_path)
+    target.archive.comments.targets = ["videos"]
+    folder = target.download_dir
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "v.info.json").write_text('{"id":"BV17x411w7KC"}')
+    state = StateStore(target.state_dir)
+
+    class Closed(SampleClient):
+        def get_replies_main_page(self, **kwargs):
+            raise BilibiliApiError("closed", code=code)
+
+    archiver = BilibiliArchiver(state)
+    result = archiver.sync_comments(target, Closed(), 23191782, synced_feeds={"videos"})
+    assert result.to_dict() == {
+        "discovered": 1, "already_archived": 0, "saved": 0, "failed": 0, "closed": 1,
+    }
+    assert not state.load_failed() and not state.read_namespace_archive(target.id, "comments")
+    assert not list(folder.glob("*.comments.*"))
+    result = archiver.sync_comments(target, SampleClient(), 23191782, synced_feeds={"videos"})
+    assert result.saved == 1
+    files = {p: p.read_bytes() for p in folder.glob("*.comments.*")}
+    assert len(files) == 2
+    progress = state.read_namespace_archive_meta(target.id, "comments")
+    result = archiver.sync_comments(target, Closed(), 23191782, refresh=True, synced_feeds={"videos"})
+    assert result.closed == 1 and result.failed == 0
+    assert state.read_namespace_archive_meta(target.id, "comments") == progress
+    assert all(p.read_bytes() == content for p, content in files.items())
 
 
 def test_existing_part_comment_sidecar_wins(tmp_path):
