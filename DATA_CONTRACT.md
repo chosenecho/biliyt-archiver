@@ -278,6 +278,10 @@ yt-dlp 默认清理部分内部字段。不要依赖 `filepath`、`requested_for
 | `upstat.archive.view`、`upstat.likes` | int | 累计播放和累计获赞。 |
 | `collections[].meta` | obj | 有此对象时从中取下列字段，否则从元素本身取。 |
 | `season_id`、`series_id`、`name`、`title`、`description`、`total` | ID、ID、str、str、str、int | 合集号、系列号、名称、备用标题、描述和平台声明的条目数。 |
+| `collections[].archives` | obj[]? | 主页接口返回的原始预览，条数可以少于 `meta.total`。 |
+| `collections[].members` | obj[]? | 开启 `archive.collection_members` 后分页取得的公开成员。数组顺序即列表顺序，每项保存 `aid`、`bvid` 和 `title`。缺失表示未采集，空数组表示已确认没有成员。 |
+
+成员清单仅针对可识别的合集和系列。合集按平台默认顺序、系列按降序读取，在同一列表中按 `aid` 去除跨页重复，保留首次出现的位置。同一投稿可以出现在多个列表。成员清单不代表已下载对应视频。平台返回的总数与实收条数不符时，本次主页更新失败，保留原有主页。
 
 ```json
 {

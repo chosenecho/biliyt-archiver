@@ -108,6 +108,7 @@ platforms:
       # grouped: 视频额外归入 videos/ 子目录
       layout: "flat"
       profile: false
+      collection_members: false  # 开启 profile 时额外分页获取全部公开合集和系列的成员，保留原始预览
       videos: true
       dynamics: false
       articles: false

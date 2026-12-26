@@ -208,6 +208,9 @@ def render_profile_markdown(
             lines.append(f"- **{title}**{suffix} — 共 {total} 项")
             if desc:
                 lines.append(f"  - {desc}")
+            for n, member in enumerate(col.get("members") or [], 1):
+                bvid = member["bvid"]
+                lines.append(f"  {n}. [{member.get('title') or bvid}](https://www.bilibili.com/video/{bvid})")
         lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"

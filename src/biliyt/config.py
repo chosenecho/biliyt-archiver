@@ -137,6 +137,7 @@ class CommentArchiveConfig(_ConfigModel):
 class BilibiliArchiveConfig(_ConfigModel):
     layout: Literal["flat", "grouped"] = "flat"
     profile: bool = False
+    collection_members: bool = False
     videos: bool = True
     dynamics: bool = False
     articles: bool = False

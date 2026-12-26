@@ -293,6 +293,77 @@ class BilibiliArchiver:
     # Profile
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _profile_collections(client: BilibiliWebClient, uid: int) -> list[dict[str, Any]]:
+        """Fetch all public lists. The API can repeat IDs across page boundaries."""
+        seasons: list[dict[str, Any]] = []
+        series: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        page_num = 1
+        total = None
+        while True:
+            data = client.get_collections(uid) if page_num == 1 else client.get_collections(uid, page_num=page_num)
+            lists = data.get("items_lists")
+            if not isinstance(lists, dict) or not any(k in lists for k in ("page", "seasons_list", "series_list")):
+                raise ValueError("主页合集响应缺少列表")
+            page = lists.get("page") or {}
+            if page_num == 1:
+                total = int(page["total"]) if "total" in page else None
+            elif int(page.get("total", -1)) != total:
+                raise ValueError("主页合集总数发生变化，请重试")
+            before = len(seasons) + len(series)
+            for name, key, rows in (("seasons_list", "season_id", seasons), ("series_list", "series_id", series)):
+                for row in lists.get(name) or []:
+                    meta = row.get("meta") or row
+                    if meta.get(key):
+                        identity = (key, str(meta[key]))
+                        if identity in seen:
+                            continue
+                        seen.add(identity)
+                    rows.append(row)
+            count = len(seasons) + len(series)
+            if total is None or count == total:
+                return seasons + series
+            if count == before or count > total:
+                raise ValueError(f"主页合集分页不完整，已获取 {count} 项，平台报告 {total} 项")
+            page_num += 1
+
+    @staticmethod
+    def _load_members(client: BilibiliWebClient, uid: int, collection: dict[str, Any]) -> None:
+        meta = collection.get("meta") or collection
+        ids = []
+        for kind in ("season", "series"):
+            value = str(meta.get(f"{kind}_id") or "")
+            if value.isascii() and value.isdigit() and int(value) > 0:
+                ids.append((kind, int(value)))
+        if len(ids) != 1:
+            return  # Preserve untyped objects without guessing their identity.
+        kind, list_id = ids[0]
+        members: dict[int, dict[str, Any]] = {}
+        expected = int(meta["total"]) if meta.get("total") is not None else None
+        pn = 1
+        while True:
+            data = client.get_collection_page(uid, kind, list_id, pn=pn)
+            total = int(data["page"]["total"])
+            if expected is None:
+                expected = total
+            if total != expected:
+                raise ValueError(f"{kind} {list_id} 主页与详情条数不一致：{expected} / {total}")
+            before = len(members)
+            for item in data.get("archives") or []:
+                aid = int(item["aid"])
+                if aid <= 0 or not item.get("bvid"):
+                    raise ValueError(f"{kind} {list_id} 存在无效视频标识")
+                member = {"aid": aid, "bvid": item["bvid"], "title": item.get("title") or ""}
+                if members.setdefault(aid, member)["bvid"] != item["bvid"]:
+                    raise ValueError(f"{kind} {list_id} 视频标识冲突 av{aid}")
+            if len(members) == total:
+                collection["members"] = list(members.values())
+                return
+            if len(members) == before or len(members) > total:
+                raise ValueError(f"{kind} {list_id} 成员分页不完整：{len(members)} / {total}")
+            pn += 1
+
     def sync_profile(
         self,
         target: ResolvedTarget,
@@ -312,7 +383,6 @@ class BilibiliArchiver:
             user_info = client.get_user_info(uid)
             relation_stat: dict[str, Any] | None = None
             upstat: dict[str, Any] | None = None
-            collections: list[dict[str, Any]] = []
 
             try:
                 relation_stat = client.get_relation_stat(uid)
@@ -326,17 +396,10 @@ class BilibiliArchiver:
                 raise
             except BilibiliApiError:
                 pass
-            try:
-                col_data = client.get_collections(uid)
-                items_lists = col_data.get("items_lists") or {}
-                for key in ("seasons_list", "series_list"):
-                    for col in items_lists.get(key) or []:
-                        if isinstance(col, dict):
-                            collections.append(col)
-            except (BilibiliRiskControlError, BilibiliAuthError):
-                raise
-            except BilibiliApiError:
-                pass
+            collections = self._profile_collections(client, uid)
+            if target.archive.collection_members:
+                for collection in collections:
+                    self._load_members(client, uid, collection)
 
             localizer = ImageLocalizer(
                 client,

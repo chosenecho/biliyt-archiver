@@ -320,14 +320,27 @@ class BilibiliWebClient:
 
     def get_collections(self, uid: int, *, page_num: int = 1, page_size: int = 20) -> dict[str, Any]:
         return self.get_json(
-            "https://api.bilibili.com/x/polymer/web-space/seasons_collections_list",
+            "https://api.bilibili.com/x/polymer/web-space/seasons_series_list",
             params={
                 "mid": uid,
                 "page_num": page_num,
                 "page_size": page_size,
             },
             signed=False,
-            referer=f"https://space.bilibili.com/{uid}/channel/collectiondetail",
+            referer=f"https://space.bilibili.com/{uid}/lists",
+        )
+
+    def get_collection_page(self, uid: int, kind: str, list_id: int, *, pn: int) -> dict[str, Any]:
+        if kind == "season":
+            endpoint = "polymer/web-space/seasons_archives_list"
+            params = {"mid": uid, "season_id": list_id, "page_num": pn, "page_size": 30, "sort_reverse": "false"}
+        elif kind == "series":
+            endpoint = "series/archives"
+            params = {"mid": uid, "series_id": list_id, "pn": pn, "ps": 30, "sort": "desc", "only_normal": "true"}
+        else:
+            raise ValueError(f"未知合集类型 {kind}")
+        return self.get_json(
+            f"https://api.bilibili.com/x/{endpoint}", params=params, referer=f"https://space.bilibili.com/{uid}/lists",
         )
 
     def get_videos_page(self, uid: int, *, pn: int = 1, ps: int = 30) -> dict[str, Any]:

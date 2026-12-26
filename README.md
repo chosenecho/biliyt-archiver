@@ -75,6 +75,7 @@ biliyt search "关键词" -k subtitle,article   # 4) 离线全文检索
 | 筛选投稿 | 用 `filters` 设置日期、时长和关键词。`recent_limit` 限制检查范围，`max_downloads` 限制新增下载数 |
 | 分批补历史视频 | `biliyt sync --only videos --full --limit 15` 全量探查，每批最多补 15 条 |
 | 归档 B 站扩展内容 | 在 `platforms.bilibili.archive` 启用对应模块。收藏夹仅保存清单。用 `biliyt sync --only comments --refresh-comments` 刷新精选评论 |
+| 保存合集和系列的完整视频顺序 | 同时打开 `platforms.bilibili.archive.profile` 和 `collection_members`，再用 `biliyt sync --only profile`。保留原有预览，另存成员清单，不额外下载成员视频 |
 
 默认归档目录为 `downloads/<platform>/<target_id>/`。迁移时一并备份 `state/`，重建搜索索引无法恢复同步进度和失败队列。详见[存储结构](ARCHITECTURE.md#4-数据存储)。下游导入、文件关联和字段定义见[归档数据规范](DATA_CONTRACT.md)。
 
