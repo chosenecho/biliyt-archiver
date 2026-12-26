@@ -42,7 +42,10 @@ def reply_involves_up(reply: dict[str, Any], up_uid: int | None) -> bool:
         return False
 
     def by_up(row: Any) -> bool:
-        member = row.get("member") if isinstance(row, dict) else None
-        return isinstance(member, dict) and str(member.get("mid")) == str(up_uid)
+        if not isinstance(row, dict):
+            return False
+        member = row.get("member")
+        mid = row.get("mid_str") or (member.get("mid") if isinstance(member, dict) else None) or row.get("mid")
+        return str(mid) == str(up_uid)
 
     return by_up(reply) or any(by_up(sub) for sub in reply.get("replies") or [])

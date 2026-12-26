@@ -15,16 +15,20 @@ from typing import Any
 
 from .bilibili.identifiers import bv_to_av, reply_involves_up
 from .bilibili.render import (
+    article_html,
+    comment_text,
+    dynamic_cards,
     format_unix_date,
     format_unix_ts,
     render_legacy_html_markdown,
     render_opus_body_markdown,
+    supplemental_paragraphs,
 )
 from .config import ResolvedTarget
 from .outputs import is_temporary
 from .platform import Platform, extract_bilibili_uid, is_playlist
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _CUE_TIME = r"(?:\d{2,}:)?\d{2}:\d{2}[,.]\d{3}"
 _CUE_LINE = re.compile(rf"^{_CUE_TIME}\s*-->\s*{_CUE_TIME}")
@@ -67,7 +71,8 @@ _DDL_STATEMENTS: tuple[str, ...] = (
         follower INTEGER,
         following INTEGER,
         archive_views INTEGER,
-        likes INTEGER
+        likes INTEGER,
+        snapshot_id TEXT
     )
     """,
     """
@@ -182,7 +187,7 @@ _DDL_STATEMENTS: tuple[str, ...] = (
         ctime INTEGER,
         published_at TEXT,
         fetched_at TEXT NOT NULL,
-        UNIQUE(target_id, carrier_kind, oid, rpid)
+        UNIQUE(target_id, rtype, oid, rpid)
     )
     """,
     """
@@ -322,24 +327,29 @@ def _markdown_to_plain_text(md: str) -> str:
 
 def _article_plain_text(payload: dict[str, Any], markdown: str, summary: str) -> str:
     text = _markdown_to_plain_text(markdown)
-    if text:
-        return text
     view = payload.get("view")
     if not isinstance(view, dict):
         view = {}
+    html = article_html(payload)
     for opus in (payload.get("opus_detail"), view.get("opus")):
-        if isinstance(opus, dict):
-            try:
+        if not isinstance(opus, dict):
+            continue
+        try:
+            if not text:
                 text = _markdown_to_plain_text(render_opus_body_markdown(opus))
-            except (AttributeError, TypeError, ValueError):
-                continue  # Unknown platform nodes must not hide the HTML or summary.
             if text:
+                # Preserve edited Markdown while restoring previously skipped paragraphs.
+                for part in supplemental_paragraphs(opus, html):
+                    plain = _markdown_to_plain_text(part)
+                    if plain and plain not in text:
+                        text += "\n" + plain
                 return text
-    for html in (payload.get("html_text"), view.get("content")):
-        if isinstance(html, str) and html.strip():
-            text = _markdown_to_plain_text(render_legacy_html_markdown(html))
-            if text:
-                return text
+        except (AttributeError, TypeError, ValueError):
+            continue  # Unknown platform nodes must not hide the HTML or summary.
+    if text:
+        return text
+    if html:
+        return _markdown_to_plain_text(render_legacy_html_markdown(html)) or summary
     return summary
 
 
@@ -365,6 +375,7 @@ def _extract_dynamic_plain_text(item: dict[str, Any]) -> tuple[str, str | None, 
         article = major.get("article") or {}
         if article.get("title"):
             parts.append(str(article["title"]).strip())
+        parts.extend(title for _, title, _ in dynamic_cards(dyn))
         return "\n".join(p for p in parts if p)
 
     main_text = _one(item)
@@ -372,7 +383,7 @@ def _extract_dynamic_plain_text(item: dict[str, Any]) -> tuple[str, str | None, 
     if isinstance(orig, dict):
         orig_id = str(orig.get("id_str") or "") or None
         orig_text = _one(orig)
-        return main_text, orig_id, orig_text
+        return main_text, None if orig_id == "0" else orig_id, orig_text
     return main_text, None, ""
 
 
@@ -462,6 +473,60 @@ class ArchiveDB:
                     (2, _utc_now_iso(), "Relative file paths in search results"),
                 )
 
+            if 3 not in applied:
+                cols = {row[1] for row in self._conn.execute("PRAGMA table_info(profile_snapshots)")}
+                if cols and "snapshot_id" not in cols:
+                    self._conn.execute("ALTER TABLE profile_snapshots ADD COLUMN snapshot_id TEXT")
+                if 1 in applied and self._conn.execute("PRAGMA table_info(comments)").fetchone():
+                    self._migrate_comments()
+                self._conn.execute(
+                    "INSERT INTO schema_migrations VALUES (?, ?, ?)",
+                    (3, _utc_now_iso(), "One comment per platform thread and reply ID within each target"),
+                )
+
+    def _migrate_comments(self) -> None:
+        # Keep the most recent snapshot per identity, preferring a direct carrier on ties.
+        # All DDL and FTS changes share the schema transaction.
+        conn = self._conn
+        conn.execute("ALTER TABLE comments RENAME TO comments_v2")
+        for stmt in _DDL_STATEMENTS:
+            if "CREATE TABLE IF NOT EXISTS comments (" in stmt:
+                conn.execute(stmt)
+        conn.execute("""
+            INSERT INTO comments
+            SELECT id,target_id,carrier_kind,oid,rtype,rpid,root_rpid,author_mid,author_name,
+                   is_up,pinned,participated,content,like_count,ctime,published_at,fetched_at
+            FROM (
+                SELECT *, MAX(is_pinned) OVER thread AS pinned, MAX(has_up_reply) OVER thread AS participated,
+                       ROW_NUMBER() OVER (thread ORDER BY (carrier_kind!='') DESC, fetched_at DESC,
+                            (carrier_kind IN ('video','article')) DESC, id DESC) AS position
+                FROM comments_v2 WINDOW thread AS (PARTITION BY target_id,rtype,oid,rpid)
+            ) WHERE position=1
+        """)
+        # Resolve old display IDs once. Never discard unrelated or orphaned historical hits.
+        conn.execute("""
+            CREATE TEMP TABLE old_hits AS
+            SELECT o.target_id, o.carrier_kind||':'||o.oid||':'||o.rpid AS item_id,
+                   CASE WHEN c.id=o.id THEN -c.id END AS new_rowid
+            FROM comments_v2 o JOIN comments c USING(target_id,rtype,oid,rpid)
+        """)
+        conn.execute("CREATE INDEX old_hits_lookup ON old_hits(target_id,item_id)")
+        conn.execute("""
+            DELETE FROM search_fts WHERE kind='comment' AND EXISTS (
+                SELECT 1 FROM old_hits h WHERE h.target_id=search_fts.target_id
+                AND h.item_id=search_fts.item_id AND h.new_rowid IS NULL)
+        """)
+        conn.execute("""
+            UPDATE search_fts SET rowid=COALESCE((
+                SELECT h.new_rowid FROM old_hits h WHERE h.target_id=search_fts.target_id
+                AND h.item_id=search_fts.item_id),rowid) WHERE kind='comment'
+        """)
+        conn.execute("DROP TABLE temp.old_hits")
+        conn.execute("DROP TABLE comments_v2")
+        for stmt in _DDL_STATEMENTS:
+            if "CREATE INDEX IF NOT EXISTS idx_comments_" in stmt:
+                conn.execute(stmt)
+
     def close(self) -> None:
         try:
             self._conn.close()
@@ -506,18 +571,23 @@ class ArchiveDB:
         source_url: str,
         display_title: str | None = None,
         local_path: str | None = None,
+        comment_id: int | None = None,
     ) -> None:
-        if kind == "subtitle" and local_path:
+        # Negative rowids map 1:1 to structured comments; other kinds always use positive rowids.
+        # Display IDs can coincide across thread types and must not drive comment deletion.
+        if comment_id is not None:
+            self._conn.execute("DELETE FROM search_fts WHERE rowid=?", (-comment_id,))
+        elif kind == "subtitle" and local_path:
             # Several languages may share a video ID. Replace only this file
             # and any legacy, pathless entry for the same video.
             self._conn.execute(
-                "DELETE FROM search_fts WHERE target_id = ? AND kind = 'subtitle' "
+                "DELETE FROM search_fts WHERE rowid>0 AND target_id = ? AND kind = 'subtitle' "
                 "AND (local_path = ? OR (local_path IS NULL AND item_id = ?))",
                 (target_id, local_path, item_id),
             )
         else:
             self._conn.execute(
-                "DELETE FROM search_fts WHERE target_id = ? AND kind = ? AND item_id = ?",
+                "DELETE FROM search_fts WHERE rowid>0 AND target_id = ? AND kind = ? AND item_id = ?",
                 (target_id, kind, item_id),
             )
         if not (title.strip() or body.strip()):
@@ -525,11 +595,13 @@ class ArchiveDB:
         self._conn.execute(
             """
             INSERT INTO search_fts(
-                target_id, kind, item_id, display_title, title, body, published_at, source_url, local_path
+                rowid, target_id, kind, item_id, display_title, title, body, published_at, source_url, local_path
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (COALESCE(?, (SELECT COALESCE(MAX(rowid), 0)+1 FROM search_fts WHERE rowid>0)),
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
+                -comment_id if comment_id is not None else None,
                 target_id,
                 kind,
                 item_id,
@@ -559,6 +631,8 @@ class ArchiveDB:
         avatar_relpath: str | None = None,
         banner_relpath: str | None = None,
         fetched_at: str | None = None,
+        snapshot_id: str | None = None,
+        history_only: bool = False,
     ) -> None:
         ts = fetched_at or _utc_now_iso()
         official_title = str((user_info.get("official") or {}).get("title") or "")
@@ -568,6 +642,22 @@ class ArchiveDB:
         likes = (upstat or {}).get("likes")
 
         with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO profile_snapshots(target_id,fetched_at,follower,following,archive_views,likes,snapshot_id)
+                SELECT :target,:ts,:fans,:following,:views,:likes,:sid
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM profile_snapshots WHERE target_id=:target AND
+                    ((:sid IS NOT NULL AND snapshot_id=:sid) OR
+                     (:sid IS NULL AND fetched_at=:ts AND follower IS :fans AND following IS :following
+                      AND archive_views IS :views AND likes IS :likes))
+                )
+                """,
+                dict(target=target_id, ts=ts, fans=follower, following=following,
+                     views=archive_views, likes=likes, sid=snapshot_id),
+            )
+            if history_only:
+                return
             self._conn.execute(
                 """
                 INSERT INTO profiles(
@@ -610,13 +700,6 @@ class ArchiveDB:
                     json.dumps(user_info, ensure_ascii=False),
                     ts,
                 ),
-            )
-            self._conn.execute(
-                """
-                INSERT INTO profile_snapshots(target_id, fetched_at, follower, following, archive_views, likes)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (target_id, ts, follower, following, archive_views, likes),
             )
 
     def upsert_video(
@@ -784,7 +867,7 @@ class ArchiveDB:
                     str(author.get("name") or ""),
                     main_text,
                     markdown_content,
-                    1 if orig_id else 0,
+                    int(isinstance(item.get("orig"), dict) or item.get("type") == "DYNAMIC_TYPE_FORWARD"),
                     orig_id,
                     orig_text,
                     (stat.get("like") or {}).get("count"),
@@ -822,7 +905,9 @@ class ArchiveDB:
         cv_id = str(payload.get("cv_id") or meta.get("id") or "")
         if not cv_id:
             return
-        opus_id = str(payload.get("opus_id") or meta.get("dyn_id_str") or "") or None
+        detail = payload.get("opus_detail")
+        nested_id = detail.get("opus_id") if isinstance(detail, dict) else None
+        opus_id = str(payload.get("opus_id") or meta.get("dyn_id_str") or meta.get("opus_id") or nested_id or "") or None
         title = str(meta.get("title") or f"cv{cv_id}")
         category = str((meta.get("category") or {}).get("name") or "")
         pub_ts = meta.get("publish_time")
@@ -902,9 +987,10 @@ class ArchiveDB:
         bundle: dict[str, Any],
         up_uid: int | str | None = None,
         local_path: str | None = None,
+        seen: set[tuple[int, str, str]] | None = None,
     ) -> int:
         """Upsert all root and nested replies from a curated comment bundle. Returns row count."""
-        fetched_at = str(bundle.get("fetched_at") or _utc_now_iso())
+        fetched_at = str(bundle.get("fetched_at") or "")
         up_str = str(up_uid) if up_uid is not None else None
 
         pinned_ids = {
@@ -943,48 +1029,48 @@ class ArchiveDB:
             return 0
 
         with self._conn:
-            # Earlier standalone bundles were indexed with an empty carrier kind.
-            # Only merge rows also present in this snapshot and the same comment section.
-            legacy = {}
-            if carrier_kind:
-                legacy = {
-                    row["rpid"]: row for row in self._conn.execute(
-                        "SELECT id,rpid,is_pinned,has_up_reply FROM comments "
-                        "WHERE target_id=? AND carrier_kind='' AND oid=? AND rtype=?",
-                        (target_id, oid, rtype),
-                    )
-                }
+            existing = {
+                row["rpid"]: row for row in self._conn.execute(
+                    "SELECT id,rpid,carrier_kind,fetched_at FROM comments WHERE target_id=? AND rtype=? AND oid=?",
+                    (target_id, rtype, oid),
+                )
+            }
             for rpid, (reply, root_rpid) in flattened.items():
                 member = reply.get("member") or {}
-                author_mid = str(member.get("mid") or "")
+                author_mid = str(reply.get("mid_str") or member.get("mid") or reply.get("mid") or "")
                 author_name = str(member.get("uname") or "")
                 is_up = 1 if (up_str is not None and author_mid == up_str) else 0
                 is_pinned = 1 if rpid in pinned_ids else 0
                 has_up_reply = int(
                     rpid in up_replied_ids or reply_involves_up(reply, up_uid if root_rpid is None else None)
                 )
-                if rpid in legacy:
-                    old = legacy[rpid]
-                    is_pinned = max(is_pinned, old["is_pinned"])
-                    has_up_reply = max(has_up_reply, old["has_up_reply"])
-                    self._conn.execute("DELETE FROM comments WHERE id=?", (old["id"],))
-                    self._conn.execute(
-                        "DELETE FROM search_fts WHERE target_id=? AND kind='comment' AND item_id=?",
-                        (target_id, f":{oid}:{rpid}"),
-                    )
+                old = existing.get(rpid)
+                if old and _snapshot_rank(old["carrier_kind"], old["fetched_at"]) > _snapshot_rank(
+                    carrier_kind, fetched_at
+                ):
+                    if is_pinned or has_up_reply:
+                        self._conn.execute(
+                            "UPDATE comments SET is_pinned=MAX(is_pinned,?),has_up_reply=MAX(has_up_reply,?) WHERE id=?",
+                            (is_pinned, has_up_reply, old["id"]),
+                        )
+                    continue
                 content = str((reply.get("content") or {}).get("message") or "").strip()
                 ctime = reply.get("ctime")
                 published_at = format_unix_ts(ctime) if ctime else "unknown"
                 likes = reply.get("like", 0)
 
-                self._conn.execute(
+                cursor = self._conn.execute(
                     """
                     INSERT INTO comments(
                         target_id, carrier_kind, oid, rtype, rpid, root_rpid,
                         author_mid, author_name, is_up, is_pinned, has_up_reply,
                         content, like_count, ctime, published_at, fetched_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(target_id, carrier_kind, oid, rpid) DO UPDATE SET
+                    ON CONFLICT(target_id, rtype, oid, rpid) DO UPDATE SET
+                        carrier_kind=excluded.carrier_kind,
+                        author_mid=excluded.author_mid,
+                        ctime=excluded.ctime,
+                        published_at=excluded.published_at,
                         root_rpid=COALESCE(excluded.root_rpid, comments.root_rpid),
                         author_name=excluded.author_name,
                         is_up=excluded.is_up,
@@ -1017,15 +1103,20 @@ class ArchiveDB:
                 self._upsert_fts(
                     target_id=target_id,
                     kind="comment",
+                    comment_id=old["id"] if old else cursor.lastrowid,
                     local_path=local_path,
                     item_id=f"{carrier_kind}:{oid}:{rpid}",
                     display_title=label,
                     title="",
-                    body=content,
+                    body=comment_text(reply),
                     published_at=published_at,
                     source_url=source_url,
                 )
 
+        if seen is not None:
+            before = len(seen)
+            seen.update((rtype, oid, rpid) for rpid in flattened)
+            return len(seen) - before
         return len(flattened)
 
     def upsert_favorite_folder(
@@ -1408,11 +1499,16 @@ def _rebuild_file(db: ArchiveDB, path: Path, errors: list[str] | None) -> Iterat
         db._conn.execute("RELEASE archive_file")
 
 
+def _snapshot_rank(kind: str, fetched: str) -> tuple[bool, str, bool]:
+    return bool(kind), fetched, kind in {"video", "article"}
+
+
 def _index_comment_bundle(
     db: ArchiveDB,
     *,
     target: ResolvedTarget,
     comment_file: Path,
+    seen: set[tuple[int, str, str]],
     carrier_kind: str,
     default_oid: str,
     default_rtype: int,
@@ -1439,6 +1535,7 @@ def _index_comment_bundle(
         source_url=str(bundle.get("source_url") or source_url),
         bundle=bundle,
         up_uid=bundle.get("up_uid") or up_uid,
+        seen=seen,
     )
 
 
@@ -1464,7 +1561,10 @@ def rebuild_target_from_disk(
         ]
 
     def archive_files(directory: Path, pattern: str) -> list[Path]:
-        return sorted(p for p in directory.glob(pattern) if not is_temporary(target, p))
+        return sorted(
+            p for p in directory.glob(pattern)
+            if root / ".biliyt" not in p.parents and not is_temporary(target, p)
+        )
 
     def _record_err(ctx: Path | str, exc: Exception) -> None:
         if errors is not None:
@@ -1472,11 +1572,29 @@ def rebuild_target_from_disk(
 
     # 1. Profile
     profile_json = root / "profile" / "profile.json"
+    latest_snapshot = None
+    for snapshot in archive_files(root / "profile" / "snapshots", "*.json"):
+        try:
+            data = json.loads(snapshot.read_bytes())
+            if not data.get("snapshot_id") or not data.get("fetched_at"):
+                raise ValueError("Missing historical profile identity or timestamp")
+            db.upsert_profile(
+                target_id=target.id, platform=target.platform.value, uid=data.get("uid") or up_uid or "",
+                user_info=data.get("user_info") or {}, relation_stat=data.get("relation_stat"),
+                upstat=data.get("upstat"), fetched_at=data["fetched_at"],
+                snapshot_id=str(data["snapshot_id"]), history_only=True,
+            )
+            if latest_snapshot is None or data["fetched_at"] > latest_snapshot[0]:
+                latest_snapshot = data["fetched_at"], snapshot
+        except Exception as exc:
+            _record_err(snapshot, exc)
+    if not profile_json.is_file() and latest_snapshot:
+        profile_json = latest_snapshot[1]
     if not is_temporary(target, profile_json) and profile_json.is_file():
         try:
             payload = json.loads(profile_json.read_text(encoding="utf-8"))
             collections = payload.get("collections")
-            if collections is None:
+            if collections is None and profile_json.parent == root / "profile":
                 col_file = root / "profile" / "collections.json"
                 collections = json.loads(col_file.read_text(encoding="utf-8")) if col_file.is_file() else []
             db.upsert_profile(
@@ -1489,7 +1607,7 @@ def rebuild_target_from_disk(
                 collections=collections or [],
                 avatar_relpath=payload.get("avatar_relpath"),
                 banner_relpath=payload.get("banner_relpath"),
-                fetched_at=payload.get("fetched_at"),
+                fetched_at=payload.get("fetched_at"), snapshot_id=payload.get("snapshot_id"),
             )
             counts["profiles"] += 1
         except Exception as exc:
@@ -1499,6 +1617,7 @@ def rebuild_target_from_disk(
     subtitles: dict[Path, list[Path]] = {}
     subtitle_results: dict[Path, bool] = {}
     attempted_comments: set[Path] = set()
+    seen_comments: set[tuple[int, str, str]] = set()
     with db._conn:
         for i, info_file in enumerate(archive_files(root, "**/*.info.json")):
             if i and i % 128 == 0:
@@ -1511,9 +1630,8 @@ def rebuild_target_from_disk(
                     db, target, info_file, errors=errors, subtitle_cache=subtitles,
                     subtitle_results=subtitle_results,
                 )
-            if not indexed:
-                continue
-            counts["videos"] += 1
+            if indexed:
+                counts["videos"] += 1
             comments_file = info_file.with_name(info_file.name.removesuffix(".info.json") + ".comments.json")
             if not comments_file.is_file():
                 continue
@@ -1521,13 +1639,15 @@ def rebuild_target_from_disk(
             db._conn.commit()
             try:
                 info = json.loads(info_file.read_text(encoding="utf-8"))
+                if not indexed and not (isinstance(info, dict) and is_playlist(info)):
+                    continue
                 vid = str(info.get("id") or info.get("display_id") or "")
                 aid = str(info.get("aid") or bv_to_av(str(info.get("bvid") or vid)) or "")
                 attempted_comments.add(comments_file)
                 counts["comments"] += _index_comment_bundle(
                     db,
                     target=target,
-                    comment_file=comments_file,
+                    comment_file=comments_file, seen=seen_comments,
                     carrier_kind="video",
                     default_oid=aid,
                     default_rtype=1,
@@ -1536,7 +1656,8 @@ def rebuild_target_from_disk(
                     up_uid=up_uid,
                 )
             except Exception as exc:
-                _record_err(comments_file, exc)
+                if indexed or comments_file in attempted_comments:
+                    _record_err(comments_file, exc)
 
     # 3. Dynamics & comments
     dyn_root = root / "dynamics"
@@ -1566,7 +1687,7 @@ def rebuild_target_from_disk(
                     counts["comments"] += _index_comment_bundle(
                         db,
                         target=target,
-                        comment_file=comments_file,
+                        comment_file=comments_file, seen=seen_comments,
                         carrier_kind="dynamic",
                         default_oid=default_oid,
                         default_rtype=default_rtype,
@@ -1603,7 +1724,7 @@ def rebuild_target_from_disk(
                     counts["comments"] += _index_comment_bundle(
                         db,
                         target=target,
-                        comment_file=comments_file,
+                        comment_file=comments_file, seen=seen_comments,
                         carrier_kind="article",
                         default_oid=cv_id,
                         default_rtype=12,
@@ -1634,7 +1755,7 @@ def rebuild_target_from_disk(
             continue
         try:
             counts["comments"] += _index_comment_bundle(
-                db, target=target, comment_file=path, carrier_kind=kind,
+                db, target=target, comment_file=path, seen=seen_comments, carrier_kind=kind,
                 default_oid="", default_rtype={"dynamic": 17, "article": 12}.get(kind, 1),
                 carrier_title=path.name, source_url="", up_uid=up_uid,
             )

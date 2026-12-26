@@ -204,6 +204,15 @@ def test_contract_documents_observed_extensions_and_legacy_fields():
         "playable_in_embed",
         "downloader_options",
         "_format_sort_fields",
+        "formats[].rows",
+        "formats[].columns",
+        "automatic_captions.<lang>[].impersonate",
+        "major.live_rcmd.content",
+        "additional.ugc",
+        "content.pictures[]",
+        "opus_detail.h5_content",
+        "snapshot_id",
+        "yt_only_backfill",
     ):
         assert f"`{field}`" in contract
 

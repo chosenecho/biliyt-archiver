@@ -24,6 +24,7 @@ from .client import (
 from .identifiers import base_bvid, bv_to_av, reply_involves_up
 from .render import (
     ImageLocalizer,
+    article_html,
     extract_dynamic_image_urls,
     extract_legacy_html_images,
     extract_opus_image_urls,
@@ -622,8 +623,11 @@ class BilibiliArchiver:
             actual = "cv" + str(payload.get("cv_id") or (payload.get("meta") or {}).get("id") or "")
         if actual != key:
             raise ValueError(f"本地归档 ID 与任务 {key} 不一致")
+        view = payload.get("view") if isinstance(payload.get("view"), dict) else {}
+        opus = payload.get("opus_detail") or view.get("opus")
+        html = article_html(payload)
         urls = extract_dynamic_image_urls(payload) if dynamic else _article_images(
-            payload["meta"], payload.get("opus_detail"), payload.get("html_text"),
+            payload["meta"], opus, html,
         )
         folder = source.parent
         localizer = ImageLocalizer(client, enabled=target.archive.download_images, referer=url)
@@ -635,8 +639,8 @@ class BilibiliArchiver:
                 updated = render_dynamic_markdown(payload, mapping)
             else:
                 updated = render_article_markdown(
-                    meta=payload["meta"], opus_detail=payload.get("opus_detail"),
-                    html_text=payload.get("html_text"), image_map=mapping,
+                    meta=payload["meta"], opus_detail=opus, html_text=html,
+                    image_map=mapping,
                 )
         else:
             updated = re.sub(

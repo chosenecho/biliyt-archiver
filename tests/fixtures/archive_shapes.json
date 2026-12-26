@@ -1,0 +1,73 @@
+{
+  "article": {
+    "cv_id": "73",
+    "opus_id": "9007199254740993",
+    "fetched_at": "2025-02-01T00:00:00+00:00",
+    "meta": {
+      "id": 73, "title": "海边的观察笔记", "summary": "摘要",
+      "ctime": 1738368000, "mtime": 1738368100, "categories": [{"name": "观察"}],
+      "stats": {"view": 15, "favorite": 4, "like": 2, "dislike": 0, "reply": 3, "share": 1, "coin": 1, "dynamic": 0}
+    },
+    "view": {"content": "<h2>潮汐观测</h2><p>普通段落</p><ol><li>检查水位</li></ol>"},
+    "opus_detail": {
+      "opus_id": 9007199254740993,
+      "content": {"paragraphs": [
+        {"para_type": 9, "format": {"indent": {}, "heading_type": 1},
+         "text": {"nodes": [{"node_type": 1, "word": {"words": "潮汐观测"}}]}},
+        {"para_type": 1, "text": {"nodes": [{"node_type": 1, "word": {"words": "普通段落"}}]}},
+        {"para_type": 6, "format": {"list_format": {"level": 1, "order": 1}},
+         "text": {"nodes": [{"node_type": 1, "word": {"words": "检查水位"}}]}}
+      ]}
+    }
+  },
+  "dynamic": {
+    "id_str": "800", "type": "DYNAMIC_TYPE_LIVE_RCMD", "visible": true,
+    "basic": {"rid_str": "800", "comment_type": 17, "comment_id_str": "800"},
+    "modules": {"module_dynamic": {"major": {"type": "MAJOR_TYPE_LIVE_RCMD",
+      "live_rcmd": {"reserve_type": 0, "content": "{\"type\":1,\"live_play_info\":{\"room_id\":22,\"uid\":42,\"title\":\"观星直播间\",\"link\":\"https://example.invalid/live\"},\"live_record_info\":null}"}
+    }}}
+  },
+  "forward": {
+    "id_str": "801", "type": "DYNAMIC_TYPE_FORWARD", "visible": false,
+    "modules": {"module_fold": {"text": "折叠"}, "module_dynamic": {
+      "desc": {"text": "周末日程"},
+      "additional": {"type": "ADDITIONAL_TYPE_UGC", "ugc": {"id_str": "52", "title": "望远镜指南", "jump_url": "//example.invalid/video"}}
+    }},
+    "orig": {"id_str": "0", "type": "DYNAMIC_TYPE_NONE", "visible": true}
+  },
+  "comment": {
+    "rpid": 101, "rpid_str": "101", "mid_str": "45", "oid_str": "52",
+    "root_str": "0", "parent_str": "0", "dialog_str": "0",
+    "member": {"mid": "45", "uname": "测试用户"},
+    "content": {
+      "message": "现场笔记",
+      "members": [{"mid": "46", "uname": "测试伙伴"}],
+      "at_name_to_mid": {"测试伙伴": 46}, "at_name_to_mid_str": {"测试伙伴": "46"},
+      "jump_url": {"https://example.invalid/chart": {"title": "潮位变化图", "pc_url": "https://example.invalid/chart"}},
+      "emote": {"[月亮]": {"text": "[月亮]", "url": "https://example.invalid/moon"}},
+      "pictures": [{"img_src": "//example.invalid/sea.jpg", "img_width": 120, "img_height": 80,
+                    "img_size": 12.5, "play_gif_thumbnail": false}]
+    }
+  },
+  "profile": {
+    "uid": 42, "fetched_at": "2025-02-01T00:00:00+00:00",
+    "user_info": {"name": "测试用户"}, "relation_stat": {"follower": 5}, "upstat": {"likes": 7}
+  },
+  "youtube": {
+    "id": "sample00001", "title": "潮汐观测视频", "location": "虚构港湾",
+    "formats": [{"format_id": "sb0", "rows": 5, "columns": 5}],
+    "subtitles": {"en": [{"ext": "vtt", "impersonate": true, "url": "https://example.invalid/sub"}]},
+    "automatic_captions": {"en": [{"ext": "vtt", "impersonate": false, "url": "https://example.invalid/auto"}]}
+  },
+  "report": {
+    "started_at": "2025-01-01T00:00:00+00:00", "finished_at": "2025-01-01T00:03:00+00:00",
+    "mode": "yt_only_backfill", "targets": []
+  },
+  "manifest": {
+    "target_id": "demo", "kind": "profile", "item_id": "42", "source_url": "https://example.invalid/profile",
+    "artifacts": [{"kind": "profile", "status": "saved", "path": "profile/profile.json",
+                   "source_url": "", "language": null, "error": null}],
+    "index_status": "saved", "index_error": null, "context": {},
+    "updated_at": "2025-02-01T00:00:00+00:00", "schema_version": 1
+  }
+}

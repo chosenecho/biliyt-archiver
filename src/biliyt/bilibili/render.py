@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import html
+import json
 import re
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
@@ -270,6 +271,31 @@ def extract_dynamic_image_urls(item: dict[str, Any]) -> list[str]:
     return [u for u in urls if u]
 
 
+def dynamic_cards(dynamic: dict[str, Any]) -> list[tuple[str, str, str]]:
+    """Read the title and public link without modifying nested platform objects."""
+    major = dynamic.get("major")
+    major = major if isinstance(major, dict) else {}
+    additional = dynamic.get("additional")
+    recommendation = major.get("live_rcmd")
+    content = recommendation.get("content") if isinstance(recommendation, dict) else None
+    if isinstance(content, str):
+        try:
+            content = json.loads(content)
+        except ValueError:
+            content = None
+    cards = []
+    for label, card in (
+        ("直播推荐", content.get("live_play_info") if isinstance(content, dict) else None),
+        ("直播", major.get("live")),
+        ("音乐", major.get("music")),
+        ("关联视频", additional.get("ugc") if isinstance(additional, dict) else None),
+    ):
+        if isinstance(card, dict) and card.get("title"):
+            link = normalize_url(str(card.get("jump_url") or card.get("link") or ""))
+            cards.append((label, str(card["title"]), link))
+    return cards
+
+
 def _render_dynamic_body(item: dict[str, Any], image_map: dict[str, str]) -> list[str]:
     lines: list[str] = []
     modules = item.get("modules") or {}
@@ -370,6 +396,8 @@ def _render_dynamic_body(item: dict[str, Any], image_map: dict[str, str]) -> lis
             lines.append(f"*（{none_block['tips']}）*")
             lines.append("")
 
+    for label, title, link in dynamic_cards(dyn):
+        lines.extend([f"**{label}**: {title}" + (f" {link}" if link.startswith(("https://", "http://")) else ""), ""])
     return lines
 
 
@@ -410,7 +438,7 @@ def render_dynamic_markdown(item: dict[str, Any], image_map: dict[str, str] | No
         orig_author = ((orig.get("modules") or {}).get("module_author") or {}).get("name") or "原动态"
         lines.append("## 转发原动态")
         lines.append("")
-        if orig_id:
+        if orig_id and orig_id != "0":
             lines.append(f"> **原作者**: {orig_author} | 原链接: https://t.bilibili.com/{orig_id}")
             lines.append(">")
         orig_body = _render_dynamic_body(orig, img_map)
@@ -486,7 +514,7 @@ def _render_opus_text_nodes(nodes: list[dict[str, Any]]) -> str:
             continue
         ntype = str(node.get("type") or "")
         nnum = node.get("node_type")
-        if ntype == "TEXT_NODE_TYPE_WORD" or nnum == 1:
+        if ntype == "TEXT_NODE_TYPE_WORD" or nnum == 1 or isinstance(node.get("word"), dict):
             word = node.get("word") or {}
             text = str(word.get("words") or "").replace("\r\n", "\n").replace("\r", "")
             style = word.get("style") or {}
@@ -517,6 +545,55 @@ def _render_opus_text_nodes(nodes: list[dict[str, Any]]) -> str:
     return "".join(parts)
 
 
+def opus_extra_text(para: dict[str, Any]) -> str:
+    """Some article/view versions reuse numeric types for headings and list items."""
+    text = para.get("text")
+    if not isinstance(text, dict) or para.get("para_type") in (1, 4, "PARA_TYPE_TEXT", "PARA_TYPE_QUOTE"):
+        return ""
+    return _render_opus_text_nodes(text.get("nodes") or []).strip()
+
+
+def supplemental_paragraphs(opus: dict[str, Any], html_text: str | None = None) -> list[str]:
+    """Recover previously skipped text, consulting HTML only for unrenderable paragraphs."""
+    extras = []
+    incomplete = False
+    for para in _iter_opus_paragraphs(opus)[1]:
+        extra = opus_extra_text(para)
+        if extra:
+            extras.append(extra)
+        elif para.get("para_type") not in (
+            1, 2, 3, 4, 5, 6, 7, "PARA_TYPE_TEXT", "PARA_TYPE_PIC", "PARA_TYPE_LINE",
+            "PARA_TYPE_QUOTE", "PARA_TYPE_LIST", "PARA_TYPE_LINK_CARD", "PARA_TYPE_CODE",
+        ):
+            incomplete = True
+        text = para.get("text")
+        if isinstance(text, dict) and any(
+            isinstance(node, dict) and not _render_opus_text_nodes([node]).strip()
+            and not isinstance(node.get("word"), dict) for node in text.get("nodes") or []
+        ):
+            incomplete = True
+    if incomplete and isinstance(html_text, str) and html_text:
+        for line in render_legacy_html_markdown(html_text).splitlines():
+            # HTML lists and headings may use different markers from the Opus renderer.
+            content = re.sub(r"^(?:#{1,6}|[-*+>]|\d+\.)\s+", "", line.strip())
+            if content and not content.startswith("!["):
+                extras.append(content)
+    return extras
+
+
+def article_html(payload: dict[str, Any]) -> str | None:
+    view = payload.get("view")
+    opus = payload.get("opus_detail")
+    for value in (
+        payload.get("html_text"),
+        view.get("content") if isinstance(view, dict) else None,
+        opus.get("h5_content") if isinstance(opus, dict) else None,
+    ):
+        if isinstance(value, str) and value.strip() and render_legacy_html_markdown(value).strip():
+            return value
+    return None
+
+
 def render_opus_body_markdown(opus_detail: dict[str, Any], image_map: dict[str, str] | None = None) -> str:
     img_map = image_map or {}
     top_pics, paragraphs = _iter_opus_paragraphs(opus_detail)
@@ -531,7 +608,24 @@ def render_opus_body_markdown(opus_detail: dict[str, Any], image_map: dict[str, 
 
     for para in paragraphs:
         ptype = para.get("para_type")
-        if ptype in (1, "PARA_TYPE_TEXT"):
+        extra = opus_extra_text(para)
+        if extra:
+            fmt = para.get("format")
+            fmt = fmt if isinstance(fmt, dict) else {}
+            listing = fmt.get("list_format")
+            heading = fmt.get("heading_type")
+            if isinstance(listing, dict):
+                order = listing.get("order")
+                prefix = f"{order}. " if isinstance(order, int) and order > 0 else "- "
+                level = listing.get("level")
+                if isinstance(level, int):
+                    prefix = "  " * max(0, min(level - 1, 8)) + prefix
+            elif isinstance(heading, int) and heading > 0:
+                prefix = "#" * min(heading + 1, 6) + " "
+            else:
+                prefix = ""
+            lines.extend([prefix + extra, ""])
+        elif ptype in (1, "PARA_TYPE_TEXT"):
             nodes = (para.get("text") or {}).get("nodes") or []
             text = _render_opus_text_nodes(nodes).strip()
             if text:
@@ -562,13 +656,13 @@ def render_opus_body_markdown(opus_detail: dict[str, Any], image_map: dict[str, 
                     prefix = f"{lidx}. " if style == 1 else "- "
                     lines.append(f"{prefix}{text}")
             lines.append("")
-        elif ptype in (6, "PARA_TYPE_LINK_CARD"):
+        elif ptype in (6, "PARA_TYPE_LINK_CARD") and para.get("link_card"):
             card = (para.get("link_card") or {}).get("card") or {}
             title = str(card.get("title") or "链接卡片")
             jump = normalize_url(str(card.get("jump_url") or ""))
             lines.append(f"- 链接卡片：[{title}]({jump})" if jump else f"- 链接卡片：{title}")
             lines.append("")
-        elif ptype in (7, "PARA_TYPE_CODE"):
+        elif ptype in (7, "PARA_TYPE_CODE") and para.get("code"):
             code = para.get("code") or {}
             lang = str(code.get("lang") or "")
             content = str(code.get("content") or "")
@@ -744,6 +838,12 @@ def render_article_markdown(
     body = ""
     if opus_detail:
         body = render_opus_body_markdown(opus_detail, img_map)
+        if body:
+            for part in supplemental_paragraphs(opus_detail, html_text or opus_detail.get("h5_content")):
+                if part not in body:
+                    body += "\n\n" + part
+        elif not html_text:
+            html_text = article_html({"opus_detail": opus_detail})
     if not body and html_text:
         body = render_legacy_html_markdown(html_text, img_map)
     if not body and summary:
@@ -811,15 +911,51 @@ def render_favorite_folder_markdown(folder: dict[str, Any], medias: list[dict[st
 # ---------------------------------------------------------------------------
 
 
+def comment_text(reply: dict[str, Any], *, markdown: bool = False) -> str:
+    """Preserve the message and expose structured attachments without fetching them."""
+    content = reply.get("content")
+    if not isinstance(content, dict):
+        return ""
+    message = str(content.get("message") or "").strip()
+    parts = [message] if message else []
+    for key in ("jump_url", "emote"):
+        mapping = content.get(key)
+        if isinstance(mapping, dict):
+            for token, obj in mapping.items():
+                if not isinstance(obj, dict):
+                    continue
+                label = obj.get("title") or obj.get("text") or token
+                if isinstance(label, str) and label and label not in message:
+                    parts.append(label)
+                if markdown and key == "jump_url":
+                    url = str(obj.get("pc_url") or token)
+                    if url.startswith(("https://", "http://")) and url not in message:
+                        parts.append(url)
+    for member in content.get("members") or []:
+        if isinstance(member, dict) and member.get("uname"):
+            parts.append("@" + str(member["uname"]))
+    for key in ("at_name_to_mid_str", "at_name_to_mid"):
+        names = content.get(key)
+        if isinstance(names, dict):
+            parts.extend("@" + name.lstrip("@") for name in names)
+    for index, picture in enumerate(content.get("pictures") or [], 1):
+        if isinstance(picture, dict) and picture.get("img_src"):
+            src = normalize_url(str(picture["img_src"]))
+            label = f"评论图片 {index}"
+            parts.append(f"[{label}](<{src}>)" if markdown and src.startswith(("https://", "http://"))
+                         and not any(c in src for c in "<>\r\n") else label)
+    return "\n".join(dict.fromkeys(part for part in parts if part == message or part not in message))
+
+
 def _format_comment_block(reply: dict[str, Any], up_uid: int | None) -> list[str]:
     member = reply.get("member") or {}
     uname = str(member.get("uname") or "未知用户")
-    mid = member.get("mid")
+    mid = reply.get("mid_str") or member.get("mid") or reply.get("mid")
     is_up = up_uid is not None and str(mid) == str(up_uid)
     badge = " **[UP主]**" if is_up else ""
     ctime = format_unix_ts(reply.get("ctime"))
     likes = reply.get("like", 0)
-    content = str((reply.get("content") or {}).get("message") or "").strip()
+    content = comment_text(reply, markdown=True)
     rpid = reply.get("rpid_str") or reply.get("rpid") or ""
 
     lines: list[str] = [
@@ -836,12 +972,12 @@ def _format_comment_block(reply: dict[str, Any], up_uid: int | None) -> list[str
                 continue
             sm = sub.get("member") or {}
             suname = str(sm.get("uname") or "未知用户")
-            smid = sm.get("mid")
+            smid = sub.get("mid_str") or sm.get("mid") or sub.get("mid")
             s_is_up = up_uid is not None and str(smid) == str(up_uid)
             s_badge = " **[UP主]**" if s_is_up else ""
             s_time = format_unix_ts(sub.get("ctime"))
             s_likes = sub.get("like", 0)
-            s_msg = str((sub.get("content") or {}).get("message") or "").strip().replace("\n", " ")
+            s_msg = comment_text(sub, markdown=True).replace("\n", " ")
             lines.append(f"- **{suname}**{s_badge} (`{s_time}` · 👍 {s_likes}): {s_msg}")
         lines.append("")
 

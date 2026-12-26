@@ -50,6 +50,18 @@
 - `fetched_at` 等项目时间为 UTC ISO 8601，精确到秒，如 `2026-01-02T03:04:05+00:00`。平台 Unix 时间通常为秒。B 站动态、专栏、收藏和评论的展示日期按 UTC+8 转换。视频的 `upload_date` 为上游日期，不推断具体时刻。抓取时间、发布时间和文件修改时间分别保存。
 - 当前没有统一的 `manifest.json`、每条记录的 `schema_version` 或跨文件事务。`.info.json` 中的 `_version` 属于 yt-dlp。SQLite 版本只描述数据库结构。
 
+### 旧归档与部署变体
+
+以下文件在历史采集快照中出现过。按原相对路径和字节保存，当前写入器不要求它们存在，也不据此恢复同步进度。快照来源无法证明某个正式版本一定写过这些文件。
+
+| 相对目标根目录的路径 | 内容与读取方式 |
+|---|---|
+| `.biliyt/manifests/<kind>/*.json` | 观察到 `schema_version=1`，`kind` 有 `profile`、`video`、`dynamic`、`comment`。还可能有 `target_id`、`item_id`、`source_url`、`artifacts[]`、`index_status`、`index_error`、`context`、`updated_at`。这些运行记录不作为正文或当前资源清单。 |
+| `artifacts[]` 的元素 | `kind`、`status`、`path`、`source_url`、`language`、`error`。保留未知值。路径、链接、错误和上下文可能含环境信息，公开副本需单独审查。 |
+| `profile/snapshots/<snapshot_id>.json` | 主页字段另加字符串 `snapshot_id`。用目标和快照 ID 识别历史统计。当前 `profile.json` 优先，缺失时重建可使用最近的有效历史快照。 |
+
+示例中所有标识、文字和网址均为替换值。可执行的最小样本见 [实采结构脱敏样本](tests/fixtures/archive_shapes.json) 和 [回归测试](tests/test_archive_shapes.py)。两者不依赖任何真实账号、凭据或归档。
+
 ## 2. 目录与关联键
 
 相对配置路径基于配置文件所在目录解析。下文 `R` 为某一目标的实际 `download_dir`。默认是 `<download_dir>/<platform>/<target_id>/`。若设置 `target.output_subdir`，该值取代整个 `<platform>/<target_id>` 部分。`platform` 为 `bilibili` 或 `youtube`。`target_id` 是用户配置的 `targets[].id`，不等同于账号 UID、昵称或频道 ID。
@@ -185,6 +197,8 @@ B 站普通字幕和弹幕可以同时选择。弹幕始终作为 XML 原件单�
 | `tbr`、`vbr`、`abr`、`filesize`、`filesize_approx` | num | 总码率、视频和音频码率通常以 kb/s 表示，文件大小或估值以字节表示。 |
 | `url`、`manifest_url`、`http_headers`、`fragments[]` | str、str、obj、obj | 临时资源地址、清单、请求头和分片信息。分片可含 `url`、`path`、`duration`。跨系统分发前检查敏感参数。 |
 
+YouTube 另见 `location`（字符串，可能含位置信息）、`formats[].rows` 和 `formats[].columns`（整数，某些格式的布局参数，不能当作视频分辨率）、`subtitles.<lang>[].impersonate` 及 `automatic_captions.<lang>[].impersonate`（实采为布尔值，表示上游请求选项）。保留原值，不依据请求参数判定是否已下载。
+
 其他可能出现的上游字段如下。
 
 | 字段 | 常见类型 | 含义 |
@@ -238,6 +252,10 @@ yt-dlp 默认清理部分内部字段。不要依赖 `filepath`、`requested_for
 语言代码保留原值，如 `zh-Hans`、`ai-zh`、`en-US`。同一语言的普通和自动字幕可能共用名称。没有可靠来源标记时将生成方式记为未知。后处理可另存 `(相对路径, 字幕块序号, 开始毫秒, 结束毫秒, 文本)`，原件仍保留全部时间码和样式。
 
 ## 4. 主页与合集
+
+早期 `profile.json` 可能只有 `uid`、`fetched_at`、`user_info`、`relation_stat`、`upstat`。`collections` 缺失或为 null 时可读同目录 `collections.json`。已有空数组不据此替换。两个图片路径缺失时按未知处理。
+
+`user_info` 中还可有 `sex`、`birthday`、`official`、`vip`、`live_room`、`school`、`profession`、`tags`、`fans_medal`、`pendant`、`nameplate`、`sys_notice`，统计中可有 `relation_stat.whisper`、`relation_stat.black`、`upstat.article`。这些可选平台属性、关系和个人资料不默认进入公开副本。
 
 `R/profile/profile.json` 是目标主页的当前快照。`profile.md` 展示头像、横幅、账号信息、简介和公开合集。`assets/` 保存已成功本地化的图片。
 
@@ -327,6 +345,21 @@ yt-dlp 默认清理部分内部字段。不要依赖 `filepath`、`requested_for
 | `major.article` | obj | 关联专栏的 `title`、`jump_url`、`desc` 字符串及 `covers` 字符串数组。 |
 | `major.common`、`major.none.tips` | obj、str | 通用卡片有 `title`、`jump_url`、`desc`、`cover`。后者为不可用提示。 |
 
+#### 可见性、转发和扩展卡片
+
+- `visible` 为布尔值。`modules.module_fold`、`module_dispute`、`module_interaction` 分别可能附带折叠、提示和互动信息。`modules.module_author` 还可有 `pub_action`、`pub_location_text`、`is_top`。保留 `basic.rid_str`、`in_audit`、`is_only_fans`、`editable`、`jump_url`、`aigc`，不把状态值解释为内容已删除。
+- `orig.type="DYNAMIC_TYPE_NONE"` 可伴随 `orig.id_str="0"`。保留原对象。占位值不用于构造回链、去重或关联原动态。转发关系可以存在于原作者或原动态 ID 未知的记录中。
+- `basic.comment_type` 还见过 14。`comment_id_str` 可以与动态 ID 不同。视频及专栏发布动态可能和原稿件共用同一评论区。
+
+以下路径相对于 `modules.module_dynamic`，同样适用于直接转发的原动态。新增卡片提取标题和可用网页链接，不为此额外下载直播、音乐或关联视频。
+
+| 载荷 | 观察到的字段与含义 |
+|---|---|
+| `major.archive` | `aid` 为数字稿件号的字符串，`duration_text` 为展示时长。`stat.play`、`stat.danmaku` 可为展示字符串，保留 `stat.vt`、`badge`、`enable_vt`、`disable_preview`、`premiere_online`、`stat_hidden`。 |
+| `major.live_rcmd.content` | 采集样本中为 JSON 字符串，另有下游已展开成对象的副本。只在解析时展开。内部有 `type`、`live_play_info`、`live_record_info`。房间信息可含 `room_id`、`uid`、`live_status`、`title`、`cover`、`online`、`area_id`、`area_name`、`parent_area_id`、`parent_area_name`、`live_start_time`、`link`、`live_id`。 |
+| `major.live`、`major.music` | `id`、`title`、`jump_url`、`cover`，直播还可有 `live_state`、`desc_first`、`desc_second`，音乐可有 `label`。 |
+| `additional.ugc` | `additional.type=ADDITIONAL_TYPE_UGC` 时仍可能缺少对象。可含 `id_str`、`head_text`、`title`、`desc_second`、`jump_url`、`cover`、`duration`、`multi_line` 和 `stat`。 |
+
 `dynamic.md` 包含作者、时间、类型、原链接、互动统计、正文和关联卡片。直接转发的原动态以引用块呈现。图像还会从 `orig` 递归提取。示例的本地图片为 `images/01_e8ee69ce3b.jpg`。图文摘要或卡片内容不代表关联稿件全文。
 
 ## 6. 专栏
@@ -366,6 +399,10 @@ yt-dlp 默认清理部分内部字段。不要依赖 `filepath`、`requested_for
 | `publish_time`、`stats.view`、`stats.like`、`stats.reply` | int | 发布时间秒数、阅读、点赞和评论数。 |
 | `origin_image_urls`、`image_urls` | str[] | 封面候选，前者非空时优先使用。 |
 
+旧文件可能完全没有 `html_text`。`view.content` 可独立保留 HTML。`opus_detail.opus_id` 可能是超过 JavaScript 安全整数范围的整数，例如顶层 `"9007199254740993"` 对应嵌套整数 `9007199254740993`。先无损读取再比较。保留 `opus_detail.h5_content`、`version`、`pub_info` 和 `view.tags[]`，不要将平台版本当作契约版本。
+
+`meta` 中还可有 `ctime`、`mtime`（Unix 时间线索）、`categories[]`、`banner_url`、`original`、`reprint`。`meta.stats` 除上表外还可含 `favorite`、`dislike`、`share`、`coin`、`dynamic` 等平台计数。保留原值，不把修改时间当作抓取时间。
+
 ### Opus 正文
 
 `opus_detail` 有两种主要结构。先检查 `content.paragraphs[]`。没有直接段落数组时，读取 `item.modules[]` 或根级 `modules[]`。每个模块的 `module_top.display.album.pics[].url` 是顶部图片，`module_content.paragraphs[]` 是正文。保留原数组顺序。
@@ -387,8 +424,12 @@ yt-dlp 默认清理部分内部字段。不要依赖 `filepath`、`requested_for
 | `2` / `PARA_TYPE_PIC` | `pic.pics[].url` 为图片 URL 字符串。 |
 | `3` / `PARA_TYPE_LINE` | 分隔线，无需正文。 |
 | `5` / `PARA_TYPE_LIST` | `list.style` 为整数，1 表示有序列表，其他按无序展示。`list.items[].nodes[]` 为列表项节点。 |
-| `6` / `PARA_TYPE_LINK_CARD` | `link_card.card.title`、`link_card.card.jump_url` 为卡片标题和链接。 |
+| `6` + `text.nodes[]` | 见过 `format.list_format.level` 和 `order`，依层级、序号和节点渲染列表项。 |
+| `9` + `text.nodes[]` | `format.heading_type` 为标题级别线索。例如 1 生成二级标题，保留文章主标题。 |
+| `6` / `PARA_TYPE_LINK_CARD` + `link_card` | `link_card.card.title`、`link_card.card.jump_url` 为卡片标题和链接。 |
 | `7` / `PARA_TYPE_CODE` | `code.lang`、`code.content` 为语言和代码文本。 |
+
+数字类型依接口和载荷解释。优先保留可识别的 `text.nodes[]`，未知类型有文字时按普通段落处理，不生成虚假的链接卡片。遇到无法识别的段落或无法渲染的扩展文字节点时，如有 HTML 正文，尝试补入缺失文字。补入的文字可能位于末尾，精确顺序仍以原始段落为准。例如 `{"para_type":6,"format":{"list_format":{"level":1,"order":1}},"text":{"nodes":[{"node_type":1,"word":{"words":"检查水位"}}]}}`。
 
 | 节点 `node_type` 或 `type` | 字段与含义 |
 |---|---|
@@ -429,6 +470,8 @@ yt-dlp 默认清理部分内部字段。不要依赖 `filepath`、`requested_for
 ## 8. 评论与回复
 
 ### 8.1 存放位置与载体
+
+播放列表级 `.info.json` 可以有同名 `.comments.json`。即便播放列表不计入分 P 视频数量，也应使用它的标题、稿件号和页面地址恢复旧评论的关联。
 
 每个评论包由 JSON 和同名 Markdown 组成。没有视频、动态或专栏正文时，评论也可独立归档。
 
@@ -514,6 +557,13 @@ yt-dlp 默认清理部分内部字段。不要依赖 `filepath`、`requested_for
 | `ctime`、`like`、`rcount` | int | 评论时间戳、点赞数、平台声明的子回复数。 |
 | `up_action.reply` | bool 或标志值 | 平台报告的 UP 主回复标志。 |
 | `replies[]` | obj | 子回复，沿用本表。数组可缺失、为 null 或为空。 |
+
+#### 评论的扩展字段
+
+- `oid_str`、`mid_str`、`root_str`、`parent_str`、`dialog_str` 对应平台 ID 的字符串形式。`root` 指根评论，`parent` 指直接父评论，`dialog` 是平台对话标识，三者不能互换。`mid` 和 `member.mid` 也可提供作者 ID。原件保留直接回复关系，结构表的 `root_rpid` 只表示所属根评论。
+- 保留 `dynamic_id`、`dynamic_id_str`、`note_cvid`、`note_cvid_str`、`invisible`、`reply_control`、`parent_reply_member`、`card_label`。`up_action.like` 与 `up_action.reply` 区分。`member` 可含头像、签名、认证及等级等个人资料。
+- `content.jump_url` 为链接映射，元素可有 `title`、`pc_url`。`emote` 为表情映射，元素可有 `text`、`url`。`members[]`、`at_name_to_mid`、`at_name_to_mid_str` 表达提及关系，`topics_meta` 为话题信息。保留未知结构。
+- `content.pictures[]` 可含 `img_src`、`img_width`、`img_height`、`img_size`、`top_right_icon`、`play_gif_thumbnail`，同级可有 `picture_scale`。新渲染的 Markdown 可链接远程附图，索引可检索图片标记、链接标题、表情和提及名称。结构表 `content` 保留消息文本。出现 URL 不代表图片已下载，不自动下载评论附件。
 
 **上例去重后只有两条根评论 `100`、`200` 和一条子回复 `201`。** 根评论 `200` 同时标为热门及 UP 主参与，`201` 的根为 `200`。依次遍历 `pinned`、`up_replied`、`top`，包括每项的 `replies`，以 `(type, oid, rpid)` 合并并保留全部来源标签。不要把三个数组长度相加。
 
@@ -615,6 +665,9 @@ UTF-8 文本，每行一个记录。视频文件通常是 `<extractor> <id>`。�
 
 ### 10.3 运行报告
 
+历史报告可能只有 `started_at`、`finished_at`、`mode`、`targets`。缺少 `warnings` 时按空列表读取。缺少 `run_id` 时保留来源路径、时间与摘要，不按空 ID 合并。历史专项流程出现过 `yt_only_backfill`，保留未知模式，当前 CLI 写入模式见下表。
+
+
 `reports/run_<run_id>.json` 和 `last_run.json` 写入同一份报告。后者随下一次保存覆盖。按 `run_id` 去重。CLI 演练不落运行报告。
 
 ```json
@@ -652,7 +705,7 @@ UTF-8 文本，每行一个记录。视频文件通常是 `<extractor> <id>`。�
 
 ## 11. SQLite 检索索引
 
-`state/biliyt.db` 当前数据库结构版本为 **2**。以下是新建数据库的全部业务表与检索列。接入历史库时按列名读取。SQLite 自身的序列表、FTS5 内部表、WAL 和共享内存不属于业务对象。
+`state/biliyt.db` 当前数据库结构版本为 **3**。以下是新建数据库的全部业务表与检索列。接入历史库时按列名读取。SQLite 自身的序列表、FTS5 内部表、WAL 和共享内存不属于业务对象。
 
 部分历史库将版本 2 用于 `profile_snapshots.snapshot_id` 和 `sync_runs.run_id` 两个可空 TEXT 列。它们可以保留，但不能据此推断全文表已有 `local_path`。程序打开旧库时按实际列迁移，保留检索记录。迁移时可从 `videos.subtitle_relpath` 恢复部分字幕路径，其余历史命中的路径可通过重新索引原件补齐。
 
@@ -697,7 +750,7 @@ UTF-8 文本，每行一个记录。视频文件通常是 `<extractor> <id>`。�
 
 ### `profile_snapshots` 主页统计历史
 
-主键 `id`，每次写入可追加。
+历史快照按目标和 `snapshot_id` 识别。无 ID 的当前快照按目标、时间和四项统计避免重复追加。
 
 | 列名 | 类型 | 含义 |
 |---|---|---|
@@ -708,6 +761,7 @@ UTF-8 文本，每行一个记录。视频文件通常是 `<extractor> <id>`。�
 | `following` | INTEGER? | 关注数 |
 | `archive_views` | INTEGER? | 累计播放 |
 | `likes` | INTEGER? | 累计获赞 |
+| `snapshot_id` | TEXT? | 历史文件的快照 ID，当前快照可空 |
 
 ### `videos` 视频元数据
 
@@ -753,7 +807,7 @@ UTF-8 文本，每行一个记录。视频文件通常是 `<extractor> <id>`。�
 | `author_name` | TEXT? | 作者名 |
 | `text_content` | TEXT? | 提取的本条正文 |
 | `markdown_content` | TEXT? | Markdown 全文 |
-| `is_forward` | INTEGER = 0 | 有原动态 ID 的标志 |
+| `is_forward` | INTEGER = 0 | 是否为转发，失效的原动态也可为 1 |
 | `orig_dynamic_id` | TEXT? | 原动态 ID |
 | `orig_text` | TEXT? | 原动态提取文字 |
 | `like_count` | INTEGER? | 点赞数 |
@@ -794,7 +848,9 @@ UTF-8 文本，每行一个记录。视频文件通常是 `<extractor> <id>`。�
 
 ### `comments` 按评论 ID 展开的根评论和直接子回复
 
-唯一键 `(target_id, carrier_kind, oid, rpid)`。
+唯一键 `(target_id, rtype, oid, rpid)`。数据库版本 3 在事务内合并旧版不同载体下的同一评论，更新全文命中并保留历史置顶、UP 主参与标记。载体已知优先，其次按项目 UTC 抓取时间取较新记录，同一时刻优先视频或专栏。记录代表快照的标题、路径和来源，其他快照的原件仍分别保留。重建计数按本轮不同评论身份计算。检索展示 ID 不替代业务键。
+
+例如视频包收录 `[101,102]`，发布动态收录 `[101,103]`，两者均为 `(1,"52")` 时合计三条。另一评论区 `(17,"52")` 的 101 单独计算。
 
 | 列名 | 类型 | 含义 |
 |---|---|---|
@@ -814,7 +870,7 @@ UTF-8 文本，每行一个记录。视频文件通常是 `<extractor> <id>`。�
 | `like_count` | INTEGER? | 点赞数 |
 | `ctime` | INTEGER? | 发表 Unix 秒 |
 | `published_at` | TEXT? | 展示时间 |
-| `fetched_at` | TEXT | 抓取时间 |
+| `fetched_at` | TEXT | 抓取时间，原包缺失时新索引写空字符串，避免将重建时间当成采集时间 |
 
 ### `favorites` 收藏夹
 
@@ -876,7 +932,7 @@ UTF-8 文本，每行一个记录。视频文件通常是 `<extractor> <id>`。�
 ### 派生文本与图片的来源
 
 - 字幕检索提取支持 SRT 和 VTT 的小时或分秒时间码。忽略 VTT 头、NOTE、STYLE、REGION 块和时间码前的提示标识。数字正文如 `2026` 保留。字幕原件仍是时间、样式和逐字内容的依据。
-- 专栏 `text_content` 先取本地 Markdown 转出的非空文字，保留手工编辑的优先权。缺失时依次尝试 `opus_detail`、`view.opus`、`html_text`、`view.content`、`meta.summary`。只有摘要或标题仍可建立记录，不能据此断定正文完整。
+- 专栏 `text_content` 先取本地 Markdown 转出的非空文字，保留手工编辑的优先权。对旧渲染器遗漏的标题、列表及扩展段落，仅在派生文本补充缺失节点。Markdown 缺失时依次尝试 `opus_detail`、`view.opus`、`html_text`、`view.content`、`opus_detail.h5_content`、`meta.summary`。只有摘要或标题仍可建立记录，不能据此断定正文完整。
 - 动态、专栏重建的 `images_json` 只接收条目 `images/` 目录中非空的 JPG、JPEG、PNG、WebP、GIF 和 AVIF 文件。忽略分片、临时文件和其他扩展名，不校验图片解码结果。
 - 旧归档无需改名或补字段。新规则影响派生内容。重建时，若同一目标、评论区类型、对象 ID 和评论 ID 的历史记录只有空载体类型，新快照能确定类型时会合并旧行并保留历史置顶、UP 主参与标记。未被当前快照覆盖的历史评论仍可能保留。需要清除历史索引时先备份状态，确认能接受第 11 节所述历史记录损失，再对全部目标使用 `biliyt db rebuild --reset`。
 
