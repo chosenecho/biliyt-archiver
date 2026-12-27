@@ -27,6 +27,25 @@ def target_for(tmp_path, *, source="123", **overrides):
     return resolve_target(cfg, cfg.targets[0], tmp_path)
 
 
+def test_no_audio_stream_is_not_a_codec_failure(tmp_path, monkeypatch):
+    from biliyt.media import extract_audio
+    target = target_for(tmp_path, write_video=True, write_audio=True)
+    target.download_dir.mkdir(parents=True, exist_ok=True)
+    video = target.download_dir / "silent.mp4"
+    video.write_bytes(b"video")
+    calls = []
+
+    def missing(args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 1, stderr=b"Stream map '0:a:0' matches no streams.")
+
+    monkeypatch.setattr(subprocess, "run", missing)
+    with pytest.raises(RuntimeError, match="没有音轨"):
+        extract_audio(video, target, "BV1xx411c7mD")
+    assert len(calls) == 1 and video.read_bytes() == b"video"
+    assert not video.with_suffix(".m4a").exists()
+
+
 def test_options_and_inheritance(tmp_path):
     cfg = AppConfig.model_validate({
         "platforms": {"bilibili": {"media": {"write_audio": True}}},

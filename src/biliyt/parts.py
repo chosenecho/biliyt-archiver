@@ -18,7 +18,11 @@ class _CheckedBiliBiliIE(BiliBiliIE):
             pages = result.get("data") if isinstance(result, dict) else None
             if (not isinstance(pages, list) or not pages or result.get("code", 0) != 0
                     or any(not isinstance(p, dict) or p.get("page") != i for i, p in enumerate(pages, 1))):
-                raise ExtractorError("分 P 列表缺失或不完整", expected=True)
+                code = result.get("code") if isinstance(result, dict) else None
+                detail = f"接口返回 code={code}" if isinstance(code, int) and code else (
+                    "未收到有效响应" if not isinstance(result, dict) else "页码或列表异常"
+                )
+                raise ExtractorError(f"分 P 列表缺失或不完整（{detail}）", expected=True)
         return result
 
 

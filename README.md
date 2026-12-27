@@ -10,6 +10,8 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-22C55E)](LICENSE)
 [![Version: v0.2.2](https://img.shields.io/badge/version-v0.2.2-16803C)](https://github.com/chosenecho/biliyt-archiver/releases)
 
+如果音频提取提示视频没有音轨，请检查平台的音频流和本地视频。程序保留视频及待重试记录，不会生成静音文件。分 P 列表异常时仍保留任务，平台有返回错误码时会一并显示。
+
 ## 快速开始
 
 ### 前置依赖

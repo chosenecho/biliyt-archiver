@@ -83,6 +83,7 @@ def test_whole_video_download_and_retry_require_pagelist(tmp_path, monkeypatch):
         assert result.failed == 1 and not result.downloaded
         failure, = state.load_failed()
         assert failure.url == BASE and failure.video_id == VIDEO_ID
+        assert "-412" in failure.error
         assert not state.read_archive_entries(target.id)
         assert not list(target.download_dir.glob("*.info.json"))
 
