@@ -548,3 +548,32 @@ def test_legacy_article_retry_id_fallback_and_conflict(tmp_path):
     assert archiver.retry_failed_item(target, rec)[0] == "downloaded"
     assert state.read_namespace_archive(target.id, "articles") == {"cv42"}
     assert not state.load_failed()
+
+
+def test_explicit_refresh_updates_only_matching_parts(sample, tmp_path):
+    bili, _ = targets(sample, tmp_path)
+    root = bili.download_dir
+    temp = root / "scratch"
+    temp.mkdir()
+    bili = replace(bili, temp_dir=temp)
+    key = "BV17x411w7KC"
+    (temp / "work.info.json").write_text(json.dumps({"id": key}))
+    (root / "list.info.json").write_text(json.dumps({"id": key, "_type": "playlist"}))
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+    class Client(SampleClient):
+        def get_videos_page(self, uid, *, pn=1, ps=30):
+            return {"list": {"vlist": [{"bvid": key}]}}
+
+        def get_video_view(self, bvid):
+            return {"bvid": bvid, "title": "整集标题", "desc": "  ", "stat": {"view": 91, "like": -1, "reply": 0}}
+
+    archiver = BilibiliArchiver(StateStore(bili.state_dir), client_factory=lambda _: Client())
+    result = archiver.sync_all(bili, only={"videos"}, refresh_existing=True)
+    assert result["video_metadata"].saved == 1
+    changed = [p for p, data in before.items() if p.read_bytes() != data]
+    assert len(changed) == 2
+    for path in changed:
+        old = json.loads(before[path])
+        assert old["id"] in {key + "_p1", key + "_p2"}
+        assert json.loads(path.read_bytes()) == {**old, "view_count": 91, "comment_count": 0}

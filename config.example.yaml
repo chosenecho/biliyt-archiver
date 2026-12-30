@@ -109,6 +109,7 @@ platforms:
       layout: "flat"
       profile: false
       collection_members: false  # 开启 profile 时额外分页获取全部公开合集和系列的成员，保留原始预览
+      # sync --refresh-existing 即使 videos 为 false 也刷新 recent_limit 内已有的视频元数据
       videos: true
       music: false             # 独立 AU 音乐，与 media.write_audio 视频音轨分别选择
       card_images: false       # 动态及直接转发中的额外卡片封面

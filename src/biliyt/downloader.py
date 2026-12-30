@@ -240,6 +240,7 @@ class SyncEngine:
         limit_override: int | None = None,
         full: bool = False,
         local: LocalFiles | None = None,
+        refresh_existing: bool = False,
     ) -> ProbeResult:
         logger = _CaptureLogger()
         result = ProbeResult(target=target)
@@ -262,7 +263,7 @@ class SyncEngine:
             return part_counts.get(video_id, 0) >= (_expected_part_count(entry) or 1)
 
         daterange = build_daterange(target.filters)
-        early_stop_after = None if full else target.filters.early_stop_after
+        early_stop_after = None if full or refresh_existing else target.filters.early_stop_after
         entry_type = _PlannedEntry if local is not None else ProbeEntry
 
         try:
@@ -721,6 +722,7 @@ class SyncEngine:
         only: set[str] | None = None,
         full: bool = False,
         refresh_comments: bool = False,
+        refresh_existing: bool = False,
     ) -> TargetRunSummary:
         summary = TargetRunSummary(
             target_id=target.id,
@@ -732,6 +734,8 @@ class SyncEngine:
 
         run_videos = "videos" in only if only is not None else target.archive.videos
 
+        if refresh_existing and target.platform == Platform.BILIBILI and not target.archive.videos:
+            run_videos = False
         if run_videos and requested(target.media, target.platform):
             self._emit("probe_start", target=target)
             # In sync mode, `--limit` caps new downloads rather than truncating the probe scan window
@@ -741,7 +745,10 @@ class SyncEngine:
                 self._emit("item_warning", message=(
                     f"{local.unmatched} 组文件无法匹配作品，可能重复获取。请保留文件名中的 ID 或 .info.json。"
                 ))
-            probe = self.probe_target(target, limit_override=None, full=full, local=local)
+            probe = self.probe_target(
+                target, full=full, local=local,
+                refresh_existing=refresh_existing and target.platform == Platform.BILIBILI,
+            )
             if probe.error:
                 summary.failed += 1
                 summary.errors.append(probe.error)
@@ -869,6 +876,7 @@ class SyncEngine:
                 full=full,
                 dry_run=dry_run,
                 refresh_comments=refresh_comments,
+                refresh_existing=refresh_existing,
             )
         else:
             from .youtube import sync_youtube

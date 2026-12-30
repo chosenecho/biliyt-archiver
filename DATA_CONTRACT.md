@@ -155,6 +155,8 @@ B 站普通字幕和弹幕可以同时选择。弹幕始终作为 XML 原件单�
 
 ### 3.1 元数据对象
 
+仅在显式使用 `sync --refresh-existing` 时，B 站按 BV 号刷新已有视频元数据。单集更新标题，分 P 保留分集标题。仅写入非空简介和可用的播放、点赞、评论计数，保留其他字段和原路径。播放列表不参与刷新。
+
 `.info.json` 由 yt-dlp 序列化，属于开放结构。示例保留主要字段，不能据此断言本地视频、字幕或封面已下载。
 
 ```json
@@ -592,6 +594,8 @@ yt-dlp 默认清理部分内部字段。不要依赖 `filepath`、`requested_for
 
 ### 9.2 各类文件的变化方式
 
+显式刷新已有 B 站动态和专栏时，按原件中的 ID 定位原目录，更新 JSON 和 Markdown，保留旁置评论和已有图片。正文不可用时保留旧正文。下游按相同路径和内容变化识别更新，不能仅凭目录名判断标题。
+
 | 场景 | 实际行为与接收建议 |
 |---|---|
 | 增量同步 | 视频主要按 ID 和分 P 进度判断。已归档只说明处理过，不能据此假设所有附件都存在。 |
@@ -714,7 +718,7 @@ UTF-8 文本，每行一个记录。视频文件通常是 `<extractor> <id>`。�
 | `targets[].downloaded`、`.failed` | int | 新保存和失败的任务数量。分 P、图片或多个文件可合计为一个候选项。 |
 | `targets[].dry_run`、`.errors` | bool、str[] | 演练标志、目标级错误文本。 |
 | `targets[].module_stats` | obj | 模块名到统计对象的映射。可能为空，特别是重试。 |
-| `module_stats.<模块>` | obj | 每项有四个整数 `discovered`、`already_archived`、`saved`、`failed`。键可为 `videos`、`profile`、`dynamics`、`articles`、`favorites`、`comments`、`music`、`comment_images`、`card_images`、`community`、`circuit_breaker`。最后一项表示鉴权或风控中断。 |
+| `module_stats.<模块>` | obj | 每项有四个整数 `discovered`、`already_archived`、`saved`、`failed`。键可为 `videos`、`video_metadata`（已有视频元数据刷新）、`profile`、`dynamics`、`articles`、`favorites`、`comments`、`music`、`comment_images`、`card_images`、`community`、`circuit_breaker`。最后一项表示鉴权或风控中断。 |
 | `module_stats.comments.closed` | int? | 已确认关闭或访问受限的评论区数。非零时提供，计入目标 `filtered_out`。具体结论看平台状态。 |
 | `module_stats.comment_images.closed`、`module_stats.card_images.closed` | int? | 依据有效缺失证据跳过的图片来源数。图片按来源计数，多个来源可复用同一对象。 |
 
