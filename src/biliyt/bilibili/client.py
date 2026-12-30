@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import random
+import re
 import time
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urljoin, urlsplit
 
 from curl_cffi import requests as cffi_requests
 
@@ -292,6 +294,54 @@ class BilibiliWebClient:
         ctype = str(resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
         return bytes(resp.content), ctype
 
+    def download_image(self, url: str) -> bytes:
+        data, _ = self.download_asset(url, referer="https://www.bilibili.com/", max_bytes=64 << 20)
+        return data
+
+    def download_asset(self, url: str, *, referer: str, max_bytes: int) -> tuple[bytes, str]:
+        """Read a public CDN asset without forwarding API credentials or signed URLs to logs."""
+        if self._circuit_open:
+            raise BilibiliRiskControlError("已停止资源请求")
+        headers = {"User-Agent": DEFAULT_USER_AGENT, "Referer": referer, "Accept-Encoding": "identity"}
+        for _ in range(5):
+            if re.search(r"[\x00-\x20\x7f\\]", url):
+                raise ValueError("非法资源地址")
+            if url.startswith("http:"):
+                url = "https:" + url[5:]
+            parts = urlsplit(url)
+            if parts.scheme != "https" or not re.fullmatch(
+                r"(?:[a-z0-9-]+\.)+(?:(?:bilibili|bilivideo|biliimg|hdslb|biliapi|bilicdn1)\.com|bilivideo\.cn|biliapi\.net)",
+                parts.netloc, re.I | re.ASCII,
+            ):
+                raise ValueError("非 B 站资源地址")
+            self._throttle()
+            with self._session.stream(
+                "GET", url, headers=headers, proxies=self._proxies, timeout=self._timeout,
+                allow_redirects=False,
+            ) as response:
+                status = response.status_code
+                if status in (301, 302, 303, 307, 308) and response.headers.get("location"):
+                    url = urljoin(url, response.headers["location"])
+                    continue
+                if status in _RISK_HTTP_STATUSES or status in (401, 403):
+                    self._circuit_open = True
+                    error = BilibiliRiskControlError if status in _RISK_HTTP_STATUSES else BilibiliAuthError
+                    raise error(f"B 站资源访问受限 (HTTP {status})", http_status=status)
+                if status != 200:
+                    raise BilibiliApiError(f"资源下载失败 (HTTP {status})", http_status=status)
+                size = response.headers.get("content-length")
+                if size is not None and not 0 < int(size) <= max_bytes:
+                    raise ValueError("资源大小异常")
+                data = bytearray()
+                for chunk in response.iter_content():
+                    if len(data) + len(chunk) > max_bytes:
+                        raise ValueError("资源超过大小限制")
+                    data.extend(chunk)
+                if not data or (size is not None and len(data) != int(size)):
+                    raise ValueError("资源长度不符")
+                return bytes(data), response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        raise ValueError("资源重定向过多")
+
     # ---- High-level Bilibili Web API endpoints ----
 
     def get_user_info(self, uid: int) -> dict[str, Any]:
@@ -320,14 +370,27 @@ class BilibiliWebClient:
 
     def get_collections(self, uid: int, *, page_num: int = 1, page_size: int = 20) -> dict[str, Any]:
         return self.get_json(
-            "https://api.bilibili.com/x/polymer/web-space/seasons_collections_list",
+            "https://api.bilibili.com/x/polymer/web-space/seasons_series_list",
             params={
                 "mid": uid,
                 "page_num": page_num,
                 "page_size": page_size,
             },
             signed=False,
-            referer=f"https://space.bilibili.com/{uid}/channel/collectiondetail",
+            referer=f"https://space.bilibili.com/{uid}/lists",
+        )
+
+    def get_collection_page(self, uid: int, kind: str, list_id: int, *, pn: int) -> dict[str, Any]:
+        if kind == "season":
+            endpoint = "polymer/web-space/seasons_archives_list"
+            params = {"mid": uid, "season_id": list_id, "page_num": pn, "page_size": 30, "sort_reverse": "false"}
+        elif kind == "series":
+            endpoint = "series/archives"
+            params = {"mid": uid, "series_id": list_id, "pn": pn, "ps": 30, "sort": "desc", "only_normal": "true"}
+        else:
+            raise ValueError(f"未知合集类型 {kind}")
+        return self.get_json(
+            f"https://api.bilibili.com/x/{endpoint}", params=params, referer=f"https://space.bilibili.com/{uid}/lists",
         )
 
     def get_videos_page(self, uid: int, *, pn: int = 1, ps: int = 30) -> dict[str, Any]:

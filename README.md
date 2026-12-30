@@ -10,6 +10,8 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-22C55E)](LICENSE)
 [![Version: v0.2.2](https://img.shields.io/badge/version-v0.2.2-16803C)](https://github.com/chosenecho/biliyt-archiver/releases)
 
+如果音频提取提示视频没有音轨，请检查平台的音频流和本地视频。程序保留视频及待重试记录，不会生成静音文件。分 P 列表异常时仍保留任务，平台有返回错误码时会一并显示。
+
 ## 快速开始
 
 ### 前置依赖
@@ -53,14 +55,14 @@ biliyt search "关键词" -k subtitle,article   # 4) 离线全文检索
 | `biliyt init` | 生成 `config.yaml` 与 `cookies/` 目录 | `-c/--config`, `-f/--force` |
 | `biliyt check` | 检查依赖、配置、代理与 Cookie 文件，可选联网解析 YouTube 音视频流 | `-c/--config`, `--youtube-video VIDEO_ID` |
 | `biliyt probe` | 探查投稿列表与 B 站扩展内容（不下载） | `-c/--config`, `-t/--target`, `-p/--platform`, `-n/--limit`, `--show` |
-| `biliyt sync` | 增量视频同步、B 站扩展归档或失败重试 | `-c/--config`, `-t/--target`, `-p/--platform`, `-n/--limit`, `--only`, `--full`, `--refresh-comments`, `--dry-run`, `--retry-failed` |
+| `biliyt sync` | 增量视频同步、两站扩展归档或失败重试 | `-c/--config`, `-t/--target`, `-p/--platform`, `-n/--limit`, `--only`, `--full`, `--refresh-comments`, `--dry-run`, `--retry-failed` |
 | `biliyt status` | 汇总各目标归档数、失败队列与最近运行摘要 | `-c/--config` |
 | `biliyt db stats` | 查看 `state/biliyt.db` 体积与各表行数 | `-c/--config` |
 | `biliyt db rebuild` | 从 `downloads/` 本地文件离线重建 SQLite 搜索索引 | `-c/--config`, `-t/--target`, `--reset` |
-| `biliyt search <query>` | 跨视频、字幕、动态、专栏与评论离线检索 | `-c/--config`, `-t/--target`, `-k/--kind`, `-n/--limit` |
+| `biliyt search <query>` | 跨视频、字幕、动态、专栏、独立音乐、社区帖与两站评论离线检索 | `-c/--config`, `-t/--target`, `-k/--kind`, `-n/--limit` |
 
-- `sync --only` 支持：`profile,videos,dynamics,articles,favorites,comments`。
-- `search --kind` 支持：`video,subtitle,dynamic,article,comment`。
+- `sync --only` 支持 `profile,videos,dynamics,articles,favorites,comments,music,comment_images,card_images,community`。
+- `search --kind` 支持 `video,subtitle,dynamic,article,comment,audio,youtube_comment,community`。
 - 退出码：`0` 成功；`1` 参数或配置错误；`2` 部分条目同步失败；`3` 存在其他正在运行的写入进程（`state/.sync.lock`）。
 
 ## 常用配置
@@ -75,8 +77,23 @@ biliyt search "关键词" -k subtitle,article   # 4) 离线全文检索
 | 筛选投稿 | 用 `filters` 设置日期、时长和关键词。`recent_limit` 限制检查范围，`max_downloads` 限制新增下载数 |
 | 分批补历史视频 | `biliyt sync --only videos --full --limit 15` 全量探查，每批最多补 15 条 |
 | 归档 B 站扩展内容 | 在 `platforms.bilibili.archive` 启用对应模块。收藏夹仅保存清单。用 `biliyt sync --only comments --refresh-comments` 刷新精选评论 |
+| 保存合集和系列的完整视频顺序 | 同时打开 `platforms.bilibili.archive.profile` 和 `collection_members`，再用 `biliyt sync --only profile`。保留原有预览，另存成员清单，不额外下载成员视频 |
 
 默认归档目录为 `downloads/<platform>/<target_id>/`。迁移时一并备份 `state/`，重建搜索索引无法恢复同步进度和失败队列。详见[存储结构](ARCHITECTURE.md#4-数据存储)。下游导入、文件关联和字段定义见[归档数据规范](DATA_CONTRACT.md)。
+
+### 在同一目标内补齐资料
+
+下列模块默认关闭。可在 `platforms.<平台>.archive` 或目标的 `archive` 中启用，也可单次指定 `--only`。命令中的目标 ID 替换成自己的配置值。
+
+| 操作 | 示例与范围 |
+|---|---|
+| B 站独立音乐 | `biliyt sync -t bili_test --only music` 保存 AU 详情、音频及可用附件。采集音乐评论时把 `music` 加入 `comments.targets` 并选择 `comments`。 |
+| B 站评论图片、卡片封面 | `biliyt sync -t bili_test --only comment_images,card_images` 从已有评论和动态发现引用。日常同步可打开 `comments.download_images`、`card_images`。 |
+| YouTube 精选评论 | `biliyt sync -t yt_test --only comments` 默认从已有归档选视频。设置 `comments.scope: listing` 可从频道列表选择。热门只返回标题时保留状态和重试任务。 |
+| YouTube 社区 | `biliyt sync -t yt_test --only community` 保存帖子和可用配图，可用 `download_images: false` 关闭图片下载。 |
+| 限定重试范围 | `biliyt sync -t yt_test --retry-failed --only comments` 仅处理对应队列。 |
+
+音乐、社区帖和 YouTube 评论保存后只更新对应文件的搜索结果。图片及附件关系保留在[归档文件](DATA_CONTRACT.md#13-音乐图片与社区内容)中。
 
 ### 只存字幕，之后再补视频
 
@@ -96,6 +113,7 @@ media:
 日常用 `biliyt sync` 增量更新。要补历史视频时，打开 `write_video`，先用 `biliyt sync --full --dry-run` 查看本地缺项，再用 `biliyt sync --full --limit 100` 分批补齐。演练列出的语言仍取决于平台是否提供。关闭某项保留已有文件，手动删除的已选文件会在全量同步时重新获取。
 
 - `probe` 和 `sync --dry-run` 会联网查询，不回写 Cookie 文件。`--dry-run --limit N` 只预览前 N 条视频候选。实际同步按成功数计，遇到过滤或失败会继续尝试后面的候选。
+- B 站明确返回评论区已关闭时，控制台列出评论区标识和返回码，单独统计关闭数量。已有评论保留，不创建空快照。旧任务在重试确认关闭后移出失败队列。重新开放后可用 `biliyt sync --only comments --refresh-comments` 刷新。
 - B 站 `--full` 和整稿重试会核对已存投稿有没有新增分 P，包括原单 P 视频。列表缺少总数时会查询详情，核对失败会保留任务，稍后用 `--retry-failed` 重试。
 - `write_video` 默认开启。`write_audio` 默认关闭，开启后另存 M4A。本地提取前优先用当前投稿信息筛选，缺少标题或标签时可能需要联网查详情。仅选音频时在独立临时目录处理媒体。两项都关闭时仍可保存字幕、元数据、封面或 B 站弹幕。
 - 即使同步进度丢失，也会保护同名已有媒体、字幕和封面。增量同步匹配到已选的非空字幕或封面时可恢复进度，已有 SRT、VTT 也会进入检索索引。遇到元数据归属冲突，会保留原件并报错。选中的空文件只有在能确认归属时才会重取，空媒体不能记为成功。

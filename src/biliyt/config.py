@@ -123,10 +123,13 @@ class RateLimitConfig(_ConfigModel):
 
 class CommentArchiveConfig(_ConfigModel):
     enabled: bool = False
-    targets: list[Literal["videos", "dynamics", "articles"]] = Field(
+    targets: list[Literal["videos", "dynamics", "articles", "music"]] = Field(
         default_factory=lambda: ["videos", "dynamics", "articles"]
     )
-    strategy: Literal["up_and_top", "off"] = "up_and_top"
+    strategy: Literal["up_and_top", "top", "off"] = "up_and_top"
+    download_images: bool = False
+    scope: Literal["archived", "listing"] = "archived"
+    max_replies_per_thread: int = Field(default=20, ge=0, le=100)
     top_n: int = Field(default=50, ge=0, le=500)
     include_pinned: bool = True
     include_up_replies: bool = True
@@ -134,10 +137,14 @@ class CommentArchiveConfig(_ConfigModel):
     refresh_recent_days: int = Field(default=0, ge=0, le=365)
 
 
-class BilibiliArchiveConfig(_ConfigModel):
+class ArchiveConfig(_ConfigModel):
     layout: Literal["flat", "grouped"] = "flat"
     profile: bool = False
+    collection_members: bool = False
     videos: bool = True
+    music: bool = False
+    card_images: bool = False
+    community: bool = False
     dynamics: bool = False
     articles: bool = False
     favorites: bool = False
@@ -149,7 +156,7 @@ class BilibiliArchiveConfig(_ConfigModel):
     comments: CommentArchiveConfig = Field(default_factory=CommentArchiveConfig)
 
     @model_validator(mode="after")
-    def _validate_api_sleep_bounds(self) -> BilibiliArchiveConfig:
+    def _validate_api_sleep_bounds(self) -> ArchiveConfig:
         if self.api_sleep_max < self.api_sleep_min:
             self.api_sleep_max = self.api_sleep_min
         return self
@@ -157,11 +164,19 @@ class BilibiliArchiveConfig(_ConfigModel):
     def any_extended_enabled(self) -> bool:
         return bool(
             self.profile
+            or self.music
+            or self.comments.download_images
+            or self.card_images
+            or self.community
             or self.dynamics
             or self.articles
             or self.favorites
             or (self.comments.enabled and self.comments.strategy != "off")
         )
+
+
+# Keep the original public constructor for callers passing a concrete config.
+BilibiliArchiveConfig = ArchiveConfig
 
 
 class _MediaOverride(MediaConfig):
@@ -181,7 +196,7 @@ class _RateLimitOverride(RateLimitConfig):
         return self
 
 
-class _ArchiveOverride(BilibiliArchiveConfig):
+class _ArchiveOverride(ArchiveConfig):
     @model_validator(mode="after")
     def _validate_api_sleep_bounds(self) -> _ArchiveOverride:
         return self
@@ -303,7 +318,7 @@ class ResolvedTarget:
     impersonate: str | None
     js_runtime: str | None
     extractor_args: dict[str, dict[str, list[str]]]
-    archive: BilibiliArchiveConfig = field(default_factory=BilibiliArchiveConfig)
+    archive: ArchiveConfig = field(default_factory=ArchiveConfig)
     temp_dir: Path | None = None
 
 
@@ -316,10 +331,10 @@ def _merge_model(base: TModel, override: TModel | None) -> TModel:
 
 
 def _merge_archive_config(
-    base: BilibiliArchiveConfig,
-    override: BilibiliArchiveConfig | None,
-) -> BilibiliArchiveConfig:
-    """Deep-merge BilibiliArchiveConfig including nested `comments` fields."""
+    base: ArchiveConfig,
+    override: ArchiveConfig | None,
+) -> ArchiveConfig:
+    """Deep-merge archive options including nested `comments` fields."""
     if override is None:
         return base.model_copy(deep=True)
     patch: dict[str, Any] = {}
@@ -339,7 +354,7 @@ def _resolve_path(raw: str, base_dir: Path) -> Path:
 def _resolve_models(
     config: AppConfig,
     target: TargetConfig,
-) -> tuple[MediaConfig, FilterConfig, RateLimitConfig, AuthConfig, BilibiliArchiveConfig]:
+) -> tuple[MediaConfig, FilterConfig, RateLimitConfig, AuthConfig, ArchiveConfig]:
     """Merge partial inputs, then validate concrete models with target context."""
     assert target.platform is not None
     platform_cfg = config.platforms.get(target.platform, PlatformConfig())
@@ -349,8 +364,18 @@ def _resolve_models(
     rate_limit = _merge_model(config.rate_limit, platform_cfg.rate_limit)
     rate_limit = _merge_model(rate_limit, target.rate_limit)
     auth = _merge_model(platform_cfg.auth, target.auth)
-    archive = _merge_archive_config(BilibiliArchiveConfig(), platform_cfg.archive)
+    defaults = ArchiveConfig()
+    if target.platform == Platform.YOUTUBE:
+        defaults.comments.strategy = "top"
+    archive = _merge_archive_config(defaults, platform_cfg.archive)
     archive = _merge_archive_config(archive, target.archive)
+    if target.platform == Platform.YOUTUBE:
+        if archive.music or archive.card_images or archive.comments.download_images:
+            raise ValueError(f"目标 {target.id} 的音乐和评论图、卡片封面选项仅用于 B 站")
+        if archive.comments.enabled and archive.comments.strategy == "up_and_top":
+            raise ValueError(f"目标 {target.id} 的 YouTube 评论策略应为 top 或 off")
+    elif archive.community or archive.comments.strategy == "top" or archive.comments.scope == "listing":
+        raise ValueError(f"目标 {target.id} 的社区帖、top 及 listing 选项仅用于 YouTube")
 
     def validate(model: TModel, field_name: str) -> TModel:
         try:

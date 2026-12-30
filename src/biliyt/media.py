@@ -21,6 +21,9 @@ def extract_audio(video: Path, target: ResolvedTarget, video_id: str) -> Path:
         args = ["ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(video), "-map", "0:a:0", "-vn"]
         for codec in ("copy", "aac"):
             result = subprocess.run([*args, "-c:a", codec, "-y", str(audio)], capture_output=True)
+            if result.returncode and b"matches no streams" in (result.stderr or b""):
+                # The only map is 0:a:0. Changing the encoder cannot create an input.
+                raise RuntimeError(f"{video.name} 没有音轨，已保留视频，请核对平台源音频")
             if result.returncode == 0 and audio.is_file() and audio.stat().st_size:
                 if ProtectOutputsPP._status(destination, target.download_dir) != status:
                     raise RuntimeError(f"文件已变化，未修改: {destination}")

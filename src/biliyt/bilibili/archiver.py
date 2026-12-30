@@ -116,6 +116,7 @@ class ExtendedModuleStats:
     saved: int = 0
     failed: int = 0
     errors: list[str] = field(default_factory=list)
+    closed: int = 0
 
     def to_dict(self) -> dict[str, int]:
         return {
@@ -123,6 +124,7 @@ class ExtendedModuleStats:
             "already_archived": self.already_archived,
             "saved": self.saved,
             "failed": self.failed,
+            **({"closed": self.closed} if self.closed else {}),
         }
 
 
@@ -150,7 +152,7 @@ class ExtendedProbeSummary:
 
 @dataclass
 class _CommentCarrier:
-    kind: str  # "videos" | "dynamics" | "articles"
+    kind: str  # "videos" | "dynamics" | "articles" | "music"
     oid: str
     rtype: int
     title: str
@@ -293,6 +295,77 @@ class BilibiliArchiver:
     # Profile
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _profile_collections(client: BilibiliWebClient, uid: int) -> list[dict[str, Any]]:
+        """Fetch all public lists. The API can repeat IDs across page boundaries."""
+        seasons: list[dict[str, Any]] = []
+        series: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        page_num = 1
+        total = None
+        while True:
+            data = client.get_collections(uid) if page_num == 1 else client.get_collections(uid, page_num=page_num)
+            lists = data.get("items_lists")
+            if not isinstance(lists, dict) or not any(k in lists for k in ("page", "seasons_list", "series_list")):
+                raise ValueError("主页合集响应缺少列表")
+            page = lists.get("page") or {}
+            if page_num == 1:
+                total = int(page["total"]) if "total" in page else None
+            elif int(page.get("total", -1)) != total:
+                raise ValueError("主页合集总数发生变化，请重试")
+            before = len(seasons) + len(series)
+            for name, key, rows in (("seasons_list", "season_id", seasons), ("series_list", "series_id", series)):
+                for row in lists.get(name) or []:
+                    meta = row.get("meta") or row
+                    if meta.get(key):
+                        identity = (key, str(meta[key]))
+                        if identity in seen:
+                            continue
+                        seen.add(identity)
+                    rows.append(row)
+            count = len(seasons) + len(series)
+            if total is None or count == total:
+                return seasons + series
+            if count == before or count > total:
+                raise ValueError(f"主页合集分页不完整，已获取 {count} 项，平台报告 {total} 项")
+            page_num += 1
+
+    @staticmethod
+    def _load_members(client: BilibiliWebClient, uid: int, collection: dict[str, Any]) -> None:
+        meta = collection.get("meta") or collection
+        ids = []
+        for kind in ("season", "series"):
+            value = str(meta.get(f"{kind}_id") or "")
+            if value.isascii() and value.isdigit() and int(value) > 0:
+                ids.append((kind, int(value)))
+        if len(ids) != 1:
+            return  # Preserve untyped objects without guessing their identity.
+        kind, list_id = ids[0]
+        members: dict[int, dict[str, Any]] = {}
+        expected = int(meta["total"]) if meta.get("total") is not None else None
+        pn = 1
+        while True:
+            data = client.get_collection_page(uid, kind, list_id, pn=pn)
+            total = int(data["page"]["total"])
+            if expected is None:
+                expected = total
+            if total != expected:
+                raise ValueError(f"{kind} {list_id} 主页与详情条数不一致：{expected} / {total}")
+            before = len(members)
+            for item in data.get("archives") or []:
+                aid = int(item["aid"])
+                if aid <= 0 or not item.get("bvid"):
+                    raise ValueError(f"{kind} {list_id} 存在无效视频标识")
+                member = {"aid": aid, "bvid": item["bvid"], "title": item.get("title") or ""}
+                if members.setdefault(aid, member)["bvid"] != item["bvid"]:
+                    raise ValueError(f"{kind} {list_id} 视频标识冲突 av{aid}")
+            if len(members) == total:
+                collection["members"] = list(members.values())
+                return
+            if len(members) == before or len(members) > total:
+                raise ValueError(f"{kind} {list_id} 成员分页不完整：{len(members)} / {total}")
+            pn += 1
+
     def sync_profile(
         self,
         target: ResolvedTarget,
@@ -312,7 +385,6 @@ class BilibiliArchiver:
             user_info = client.get_user_info(uid)
             relation_stat: dict[str, Any] | None = None
             upstat: dict[str, Any] | None = None
-            collections: list[dict[str, Any]] = []
 
             try:
                 relation_stat = client.get_relation_stat(uid)
@@ -326,17 +398,10 @@ class BilibiliArchiver:
                 raise
             except BilibiliApiError:
                 pass
-            try:
-                col_data = client.get_collections(uid)
-                items_lists = col_data.get("items_lists") or {}
-                for key in ("seasons_list", "series_list"):
-                    for col in items_lists.get(key) or []:
-                        if isinstance(col, dict):
-                            collections.append(col)
-            except (BilibiliRiskControlError, BilibiliAuthError):
-                raise
-            except BilibiliApiError:
-                pass
+            collections = self._profile_collections(client, uid)
+            if target.archive.collection_members:
+                for collection in collections:
+                    self._load_members(client, uid, collection)
 
             localizer = ImageLocalizer(
                 client,
@@ -1088,6 +1153,15 @@ class BilibiliArchiver:
                 or _parse_unix_datetime(item.get("release_timestamp"))
                 or _parse_upload_date(item.get("upload_date"))
             )
+        elif kind == "music":
+            oid = str(item.get("id") or "")
+            if not re.fullmatch(r"[1-9][0-9]*", oid):
+                return None
+            rtype = 14
+            key = f"dynamic:14:{oid}"  # Share progress with an existing music dynamic.
+            title = str(item.get("title") or f"au{oid}")
+            url = f"https://www.bilibili.com/audio/au{oid}"
+            published = _parse_unix_datetime(item.get("passtime"))
         elif kind == "articles":
             meta = item.get("meta") or item
             oid = str(item.get("cv_id") or meta.get("id") or "")
@@ -1117,15 +1191,20 @@ class BilibiliArchiver:
         self, target: ResolvedTarget, client: BilibiliWebClient, uid: int, full: bool,
         synced_feeds: set[str], stats: ExtendedModuleStats,
     ) -> Iterator[_CommentCarrier]:
+        from .music import music_items
+
         root = target.download_dir
         enabled = set(target.archive.comments.targets)
         seen: set[tuple[int, str]] = set()
-        for kind in ("videos", "articles", "dynamics"):
-            if kind not in enabled:
+        music_sidecars: dict[str, Path] = {}
+        for kind in ("videos", "articles", "dynamics", "music"):
+            if kind not in enabled and not (kind == "dynamics" and "music" in enabled):
                 continue
             if kind == "videos":
                 files = [p for folder in (root, root / "videos")
                          for p in sorted(folder.glob("*.info.json"), reverse=True)]
+            elif kind == "music":
+                files = sorted((root / "audio").glob("au*/au*.json"))
             else:
                 files = sorted((root / kind).glob(f"*/{kind[:-1]}.json"), reverse=True)
             if kind == "videos":
@@ -1139,13 +1218,23 @@ class BilibiliArchiver:
                 if not isinstance(item, dict):
                     continue
                 name = file.name.removesuffix(".info.json") + ".comments.json" if kind == "videos" else "comments.json"
-                carrier = self._comment_carrier(root, kind, item, file.with_name(name))
+                if kind == "music":
+                    if file.stem != file.parent.name or file.stem != f"au{item.get('id')}" or str(item.get("uid")) != str(uid):
+                        continue
+                    carrier = self._comment_carrier(root, kind, item, music_sidecars.get(str(item["id"])))
+                else:
+                    carrier = self._comment_carrier(root, kind, item, file.with_name(name))
+                    if kind not in enabled:
+                        if carrier and carrier.rtype == 14 and carrier.json_path.is_file():
+                            music_sidecars[carrier.oid] = carrier.json_path
+                        continue
                 if carrier and (carrier.rtype, carrier.oid) not in seen:
                     seen.add((carrier.rtype, carrier.oid))
                     yield carrier
 
         # Already synced feeds have just written the same items locally.
         sources = {
+            "music": (music_items(client, uid), None),
             "videos": (self._video_items(client, uid), target.filters.recent_limit),
             "articles": (self._feed_items(client, uid, False), target.archive.articles_limit),
             "dynamics": (self._feed_items(client, uid, True), target.archive.dynamics_limit),
@@ -1155,7 +1244,8 @@ class BilibiliArchiver:
                 continue
             try:
                 for item in islice(items, None if full else limit):
-                    carrier = self._comment_carrier(root, kind, item)
+                    path = music_sidecars.get(str(item["id"])) if kind == "music" else None
+                    carrier = self._comment_carrier(root, kind, item, path)
                     if carrier and (carrier.rtype, carrier.oid) not in seen:
                         seen.add((carrier.rtype, carrier.oid))
                         yield carrier
@@ -1184,20 +1274,31 @@ class BilibiliArchiver:
 
     def _save_comments(
         self, target: ResolvedTarget, client: BilibiliWebClient, uid: int, carrier: _CommentCarrier,
-    ) -> str:
+    ) -> str | None:
+        """Return the saved timestamp, or None for a confirmed closed section."""
         ccfg = target.archive.comments
-        bundle = self.fetch_curated_comments(
-            client,
-            oid=carrier.oid,
-            rtype=carrier.rtype,
-            up_uid=uid,
-            top_n=ccfg.top_n,
-            include_pinned=ccfg.include_pinned,
-            include_up_replies=ccfg.include_up_replies,
-            max_sub_replies_per_root=ccfg.max_sub_replies_per_root,
-        )
+        try:
+            bundle = self.fetch_curated_comments(
+                client,
+                oid=carrier.oid,
+                rtype=carrier.rtype,
+                up_uid=uid,
+                top_n=ccfg.top_n,
+                include_pinned=ccfg.include_pinned,
+                include_up_replies=ccfg.include_up_replies,
+                max_sub_replies_per_root=ccfg.max_sub_replies_per_root,
+            )
+        except (BilibiliRiskControlError, BilibiliAuthError):
+            raise
+        except BilibiliApiError as exc:
+            if exc.code not in {12061, 12002}:
+                raise
+            # No empty snapshots or success markers. A future sync may see it reopen.
+            self.state.remove_failure(target.id, carrier.source_url, item_type="comment")
+            self._emit("comment_closed", target=target, key=carrier.archive_key, code=exc.code)
+            return None
         kind = carrier.kind.removesuffix("s")
-        if kind not in {"video", "dynamic", "article"}:
+        if kind not in {"video", "dynamic", "article", "music"}:
             kind = {1: "video", 12: "article"}.get(carrier.rtype, "dynamic")
         bundle.update(carrier_kind=kind, carrier_title=carrier.title, source_url=carrier.source_url, up_uid=uid)
         preserve_md = not carrier.json_path.exists() and carrier.md_path.is_file()
@@ -1296,7 +1397,11 @@ class BilibiliArchiver:
                         rtype=carrier.rtype, bundle=bundle, up_uid=bundle.get("up_uid") or uid,
                     ))
                 else:
-                    archived_meta[carrier.archive_key] = self._save_comments(target, client, uid, carrier)
+                    fetched = self._save_comments(target, client, uid, carrier)
+                    if fetched is None:
+                        stats.closed += 1
+                        continue
+                    archived_meta[carrier.archive_key] = fetched
                 stats.saved += 1
             except (BilibiliRiskControlError, BilibiliAuthError) as exc:
                 self._emit("ext_module_done", target=target, module="comments", stats=stats)
@@ -1347,18 +1452,37 @@ class BilibiliArchiver:
         if target.platform != Platform.BILIBILI:
             return results
 
+        from .music import sync_music
+
+        def music(target, client, uid, **options):
+            return sync_music(self, target, client, uid, **options)
+
+        def attachments(target, client, uid, *, kind, **options):
+            from .attachments import sync_attachments
+
+            return sync_attachments(self, target, client, kind, **options)
+
         cfg = target.archive
+        if only is not None:
+            only = set(only)
+            if "comments" in only and cfg.comments.download_images:
+                only.add("comment_images")
+            if "dynamics" in only and cfg.card_images:
+                only.add("card_images")
         batch = {"full": full, "limit_override": limit_override}
         modules = {
             "profile": (cfg.profile, self.sync_profile, {}),
             "favorites": (cfg.favorites, self.sync_favorites, {"full": full}),
             "articles": (cfg.articles, self.sync_articles, batch),
             "dynamics": (cfg.dynamics, self.sync_dynamics, batch),
+            "music": (cfg.music, music, batch),
             "comments": (
                 cfg.comments.enabled and cfg.comments.strategy != "off",
                 self.sync_comments,
                 {**batch, "refresh": refresh_comments},
             ),
+            "comment_images": (cfg.comments.download_images, attachments, {**batch, "kind": "comment_images"}),
+            "card_images": (cfg.card_images, attachments, {**batch, "kind": "card_images"}),
         }
         selected = [
             (name, sync, options) for name, (enabled, sync, options) in modules.items()
@@ -1380,6 +1504,8 @@ class BilibiliArchiver:
                 for name, sync, options in selected:
                     if name == "comments" and not dry_run:
                         options["synced_feeds"] = {k for k, v in results.items() if not v.failed}
+                        if limit_override is not None:
+                            options["synced_feeds"].discard("music")
                     results[name] = sync(target, client, uid, dry_run=dry_run, **options)
             except _ModuleInterrupted as interrupted:
                 results[interrupted.module] = interrupted.stats
@@ -1396,13 +1522,26 @@ class BilibiliArchiver:
         target: ResolvedTarget,
         record: FailedRecord,
     ) -> tuple[str, str]:
-        """Retry one non-video failed record (`comment` / `article` / `dynamic`)."""
+        """Retry one non-video failed record."""
         uid = extract_bilibili_uid(target.source)
         if uid is None:
             return "failed", f"无法从 {target.source!r} 解析 B 站 UID"
 
         try:
             with self._client_factory(target) as client:
+                if record.item_type in {"music", "comment_images", "card_images"}:
+                    if record.item_type == "music":
+                        from .music import sync_music
+
+                        stats = sync_music(self, target, client, uid, record=record)
+                    else:
+                        from .attachments import sync_attachments
+
+                        stats = sync_attachments(self, target, client, record.item_type, record=record)
+                    if stats.failed:
+                        return "failed", "; ".join(stats.errors)
+                    return ("downloaded", "") if stats.saved else ("filtered", "已归档")
+
                 if record.item_type == "comment":
                     extra = record.extra or {}
                     oid = str(extra.get("oid") or "")
@@ -1428,7 +1567,8 @@ class BilibiliArchiver:
                         kind=kind, oid=oid, rtype=rtype, title=title, json_path=json_path,
                         md_path=md_path, archive_key=archive_key, source_url=record.url,
                     )
-                    self._save_comments(target, client, uid, carrier)
+                    if self._save_comments(target, client, uid, carrier) is None:
+                        return "filtered", "评论区已关闭，已移出失败队列"
                     return "downloaded", ""
 
                 image_source = (record.extra or {}).get("image_source")
@@ -1479,6 +1619,8 @@ class BilibiliArchiver:
                     return "downloaded", ""
 
                 return "failed", f"不支持的失败重试类型: {record.item_type}"
+        except _ModuleInterrupted as exc:
+            raise exc.cause from exc
         except (BilibiliRiskControlError, BilibiliAuthError):
             raise
         except Exception as exc:

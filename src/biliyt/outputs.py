@@ -289,9 +289,20 @@ class LocalFiles:
             # Custom media templates can share a top-level folder with Bilibili exports.
             # Exclude only generated image assets, never an entire media subtree.
             parts = path.relative_to(target.download_dir).parts
+            if (target.platform == Platform.BILIBILI and len(parts) == 3 and parts[0] == "audio"
+                    and re.fullmatch(r"au[0-9]+", parts[1])
+                    and path.stem in {parts[1], "cover", "lyrics"}
+                    and path.suffix.lower() in AUDIO | SUBS | IMAGES):
+                continue
             if path.suffix.lower() in IMAGES and (
                 parts[:2] == ("profile", "assets")
-                or (len(parts) >= 4 and parts[0] in {"articles", "dynamics"} and parts[2] == "images")
+                or (len(parts) == 4 and parts[2] == "images" and (
+                    (target.platform == Platform.BILIBILI and parts[0] in {"articles", "dynamics"})
+                    or (target.platform == Platform.YOUTUBE and parts[0] == "community"
+                        and re.fullmatch(r"\d{3,}-[a-f0-9]{64}", path.stem))
+                ))
+                or (len(parts) >= 3 and parts[0] in {"comment_images", "card_images"}
+                    and parts[1] in {"objects", "previews"} and re.fullmatch(r"[a-f0-9]{64}(-fullsize)?", path.stem))
             ):
                 continue
             if not path.is_file() or not path.stat().st_size:

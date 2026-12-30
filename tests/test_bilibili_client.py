@@ -37,6 +37,27 @@ class _FakeSession:
         return self._responses.pop(0)
 
 
+def test_space_collections_route_and_paging() -> None:
+    session = _FakeSession([_FakeResponse(payload={"code": 0, "data": {"items_lists": {}}})])
+    client = BilibiliWebClient(session=session)
+    client.get_collections(23191782, page_num=2, page_size=5)
+    call = session.calls[0]
+    assert call["url"] == "https://api.bilibili.com/x/polymer/web-space/seasons_series_list"
+    assert call["params"] == {"mid": 23191782, "page_num": 2, "page_size": 5}
+
+
+def test_collection_detail_routes_keep_distinct_sort_and_page_parameters() -> None:
+    session = _FakeSession([_FakeResponse(payload={"code": 0, "data": {}}) for _ in range(2)])
+    client = BilibiliWebClient(session=session, sleeper=lambda _: None)
+    client.get_collection_page(123, "season", 9, pn=2)
+    client.get_collection_page(123, "series", 9, pn=3)
+    season, series = session.calls
+    assert season["url"].endswith("/web-space/seasons_archives_list")
+    assert season["params"] == {"mid": 123, "season_id": 9, "page_num": 2, "page_size": 30, "sort_reverse": "false"}
+    assert series["url"].endswith("/x/series/archives")
+    assert series["params"] == {"mid": 123, "series_id": 9, "pn": 3, "ps": 30, "only_normal": "true", "sort": "desc"}
+
+
 def test_load_netscape_cookies_parses_httponly_and_filters_domain(tmp_path: Path) -> None:
     p = tmp_path / "cookies.txt"
     p.write_text(

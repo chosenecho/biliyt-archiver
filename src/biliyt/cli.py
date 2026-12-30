@@ -237,7 +237,10 @@ def probe(
     console.print(summary_table)
 
 
-_VALID_ONLY_MODULES = {"profile", "videos", "dynamics", "articles", "favorites", "comments"}
+_VALID_ONLY_MODULES = {
+    "profile", "videos", "dynamics", "articles", "favorites", "comments",
+    "music", "comment_images", "card_images", "community",
+}
 
 
 def _parse_only_modules(raw: str | None) -> set[str] | None:
@@ -261,14 +264,14 @@ def sync(
     only: Optional[str] = typer.Option(
         None,
         "--only",
-        help="仅运行指定模块，逗号分隔（profile,videos,dynamics,articles,favorites,comments）",
+        help="仅运行指定模块，逗号分隔（" + ",".join(sorted(_VALID_ONLY_MODULES)) + "）",
     ),
     full: bool = typer.Option(False, "--full", help="全量回溯并补齐已选的缺失文件（可用 --limit 分批）"),
     refresh_comments: bool = typer.Option(False, "--refresh-comments", help="强制刷新已归档条目的精选评论"),
     dry_run: bool = typer.Option(False, "--dry-run", help="演练模式：预览候选条目，不实际下载"),
     retry_failed: bool = typer.Option(False, "--retry-failed", help="仅重试 state/failed.jsonl 中的历史失败条目"),
 ) -> None:
-    """增量同步目标用户视频与 B 站全量内容（支持 dry-run、分模块与历史失败重试）。"""
+    """同步两站视频及选定的音乐、图文、评论和图片，支持预览、补缺和失败重试。"""
     from .db import ArchiveDB
     from .downloader import SyncEngine, build_run_report
 
@@ -343,6 +346,8 @@ def sync(
                 console.print(f"      [red]✗ 重试仍失败: {payload['detail']}[/red]")
         elif event == "target_error":
             console.print(f"    [red]✗ 目标解析失败: {payload['error']}[/red]")
+        elif event == "comment_closed":
+            console.print(f"      评论区已关闭 {rich_escape(payload['key'])}（{payload['code']}）")
         elif event == "ext_index_warning":
             console.print(f"      [yellow]索引待修复: {rich_escape(str(payload['error']))}[/yellow]")
         elif event == "ext_module_start":
@@ -352,6 +357,7 @@ def sync(
             console.print(
                 f"      发现 {st.discovered} | 已归档 {st.already_archived} | "
                 f"新增 [green]{st.saved}[/green] | 失败 [red]{st.failed}[/red]"
+                + (f" | 评论区已关闭 {st.closed}" if st.closed else "")
             )
             for err in st.errors[:3]:
                 console.print(f"      [red]! {err}[/red]")
@@ -367,6 +373,7 @@ def sync(
                     targets_by_id,
                     target_ids=set(target) if target else None,
                     dry_run=dry_run,
+                    only=only_modules,
                 )
                 mode = "retry_failed_dry_run" if dry_run else "retry_failed"
             else:
@@ -436,6 +443,7 @@ def sync(
         mod_table.add_column("发现", justify="right")
         mod_table.add_column("已归档", justify="right", style="dim")
         mod_table.add_column("新增保存", justify="right", style="green")
+        mod_table.add_column("已关闭", justify="right")
         mod_table.add_column("失败", justify="right", style="red")
         for s in summaries:
             for mod_name, ms in s.module_stats.items():
@@ -445,6 +453,7 @@ def sync(
                     str(ms.get("discovered", 0)),
                     str(ms.get("already_archived", 0)),
                     str(ms.get("saved", 0)),
+                    str(ms.get("closed", 0)),
                     str(ms.get("failed", 0)),
                 )
         console.print(mod_table)
@@ -480,6 +489,7 @@ def status(
     table.add_column("启用", no_wrap=True)
     table.add_column("视频", justify="right", style="green", no_wrap=True)
     table.add_column("动/专/评", justify="right", style="green", no_wrap=True)
+    table.add_column("音乐/社区", justify="right", no_wrap=True)
     table.add_column("失败", justify="right", style="red", no_wrap=True)
     table.add_column("输出目录", style="dim")
 
@@ -496,6 +506,7 @@ def status(
             "是" if t.enabled else "[dim]否[/dim]",
             str(archived_n),
             f"{dyn_n}/{art_n}/{cmt_n}",
+            f"{state.count_namespace_archive(t.id, 'music')}/{state.count_namespace_archive(t.id, 'community')}",
             str(failed_n),
             str(t.download_dir),
         )
@@ -635,7 +646,7 @@ def db_rebuild(
     )
 
 
-_VALID_SEARCH_KINDS = {"video", "subtitle", "dynamic", "article", "comment"}
+_VALID_SEARCH_KINDS = {"video", "subtitle", "dynamic", "article", "comment", "audio", "community", "youtube_comment"}
 
 
 @app.command()
@@ -647,15 +658,15 @@ def search(
         None,
         "--kind",
         "-k",
-        help="按内容类型过滤，逗号分隔（video,subtitle,dynamic,article,comment）",
+        help="按内容类型过滤，逗号分隔（" + ",".join(sorted(_VALID_SEARCH_KINDS)) + "）",
     ),
     limit: int = typer.Option(20, "--limit", "-n", min=1, max=200, help="最多返回条数"),
 ) -> None:
-    """在本地 SQLite 归档库中跨视频、字幕、动态、专栏与评论全文检索。"""
+    """在本地跨视频、字幕、音乐、动态、专栏、社区帖和两站评论检索。"""
     from .db import ArchiveDB
 
     try:
-        _, _, state_dir = _resolve_state_dir(config)
+        state_dir = _resolve_state_dir(config)[2]
     except Exception as exc:
         console.print(f"[red]加载配置失败:[/red] {exc}")
         raise typer.Exit(code=1)

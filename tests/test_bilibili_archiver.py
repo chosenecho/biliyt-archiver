@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from biliyt.bilibili.archiver import BilibiliArchiver
-from biliyt.bilibili.client import BilibiliRiskControlError
+from biliyt.bilibili.client import BilibiliApiError, BilibiliRiskControlError
 from biliyt.config import (
     AppConfig,
     BilibiliArchiveConfig,
@@ -21,6 +21,95 @@ from biliyt.db import ArchiveDB
 from biliyt.downloader import SyncEngine
 from biliyt.platform import Platform
 from biliyt.state import FailedRecord, StateStore
+
+
+def test_collection_members_preserve_preview_order_and_shared_videos(tmp_path: Path) -> None:
+    preview = [{"aid": 2, "title": "preview"}]
+    class Lists(_FakeBilibiliClient):
+        def get_collections(self, uid, **kwargs):
+            return {"items_lists": {
+                "seasons_list": [{"meta": {"season_id": 7, "total": 3}, "archives": preview}],
+                "series_list": [{"meta": {"series_id": 7, "total": 1}}],
+            }}
+
+        def get_collection_page(self, uid, kind, list_id, *, pn):
+            assert list_id == 7
+            if kind == "series":
+                return {"page": {"num": 1, "total": 1}, "archives": [{"aid": 1, "bvid": "BV1"}]}
+            ids = [2, 1] if pn == 1 else [1, 3]
+            return {"page": {"page_num": pn, "total": 3},
+                    "archives": [{"aid": i, "bvid": f"BV{i}", "title": str(i)} for i in ids]}
+
+    target = _make_target(tmp_path)
+    target.archive.collection_members = True
+    archiver = BilibiliArchiver(StateStore(target.state_dir))
+    result = archiver.sync_profile(target, Lists(), 23191782)
+    assert result.saved == 1 and not result.failed
+    profile = target.download_dir / "profile"
+    season, series = json.loads((profile / "collections.json").read_bytes())
+    assert season["archives"] == preview
+    assert [r["aid"] for r in season["members"]] == [2, 1, 3]
+    assert [r["aid"] for r in series["members"]] == [1]
+    assert json.loads((profile / "profile.json").read_bytes())["collections"] == [season, series]
+
+
+def test_incomplete_members_keep_previous_profile(tmp_path: Path) -> None:
+    class Missing(_FakeBilibiliClient):
+        def get_collection_page(self, uid, kind, list_id, *, pn):
+            assert pn <= 2
+            return {"page": {"total": 5}, "archives": [{"aid": 1, "bvid": "BV1"}]}
+
+    target = _make_target(tmp_path)
+    archiver = BilibiliArchiver(StateStore(target.state_dir))
+    assert archiver.sync_profile(target, _FakeBilibiliClient(), 23191782).saved
+    file = target.download_dir / "profile/collections.json"
+    old = file.read_bytes()
+    target.archive.collection_members = True
+    result = archiver.sync_profile(target, Missing(), 23191782)
+    assert result.failed and not result.saved
+    assert file.read_bytes() == old
+
+
+def test_profile_paginates_overlapping_collections(tmp_path: Path) -> None:
+    class Pages(_FakeBilibiliClient):
+        def get_collections(self, uid, *, page_num=1, page_size=20):
+            assert page_num in (1, 2)
+            return {"items_lists": {
+                "page": {"total": 3, "page_num": page_num, "page_size": 2},
+                "seasons_list": [{"meta": {"season_id": 1}}] if page_num == 1 else [],
+                "series_list": [{"meta": {"series_id": i}} for i in range(1, page_num + 1)],
+            }}
+
+    target = _make_target(tmp_path)
+    archiver = BilibiliArchiver(StateStore(target.state_dir))
+    result = archiver.sync_profile(target, Pages(), 23191782)
+    assert result.saved == 1 and not result.failed
+    profile = target.download_dir / "profile"
+    rows = json.loads((profile / "collections.json").read_text(encoding="utf8"))
+    assert rows == json.loads((profile / "profile.json").read_text(encoding="utf8"))["collections"]
+    assert [r["meta"] for r in rows] == [{"season_id": 1}, {"series_id": 1}, {"series_id": 2}]
+
+
+@pytest.mark.parametrize("failure", ["404", "missing", "stalled"])
+def test_broken_collections_do_not_erase_previous_profile(tmp_path: Path, failure: str) -> None:
+    class Bad(_FakeBilibiliClient):
+        def get_collections(self, uid, *, page_num=1, page_size=20):
+            if failure == "404":
+                raise BilibiliApiError("HTTP 404", http_status=404)
+            if failure == "missing":
+                return {}
+            assert page_num <= 2
+            return {"items_lists": {"page": {"total": 2, "page_size": 1},
+                                    "series_list": [{"meta": {"series_id": 1}}]}}
+
+    target = _make_target(tmp_path)
+    archiver = BilibiliArchiver(StateStore(target.state_dir))
+    assert archiver.sync_profile(target, _FakeBilibiliClient(), 23191782).saved == 1
+    profile = target.download_dir / "profile"
+    before = {p: p.read_bytes() for p in profile.glob("*.*") if p.is_file()}
+    result = archiver.sync_profile(target, Bad(), 23191782)
+    assert result.failed == 1 and not result.saved
+    assert before and all(p.read_bytes() == raw for p, raw in before.items())
 
 
 class _FakeBilibiliClient:
@@ -257,6 +346,33 @@ def _make_target(tmp_path: Path) -> Any:
         ],
     )
     return resolve_target(cfg, cfg.targets[0], tmp_path)
+
+
+def test_closed_comment_retry_and_error_isolation(tmp_path: Path) -> None:
+    class Client(_FakeBilibiliClient):
+        code = 12003
+
+        def get_replies_main_page(self, **kwargs):
+            raise BilibiliApiError("评论接口返回错误", code=self.code)
+
+    target = _make_target(tmp_path)
+    target.archive.comments.targets = ["videos"]
+    target.download_dir.mkdir(parents=True)
+    (target.download_dir / "v.info.json").write_text('{"id":"BV17x411w7KC"}')
+    state = StateStore(target.state_dir)
+    client = Client()
+    archiver = BilibiliArchiver(state, client_factory=lambda _: client)
+    engine = SyncEngine(state, bili_archiver=archiver)
+    summary = engine.sync_target(target, only={"comments"})
+    assert summary.failed == 1 and len(state.load_failed()) == 1
+    client.code = 12061
+    [result] = engine.retry_failed({target.id: target})
+    assert (result.failed, result.downloaded, result.filtered_out) == (0, 0, 1)
+    assert not state.load_failed()
+    summary = engine.sync_target(target, only={"comments"})
+    assert summary.module_stats["comments"]["closed"] == 1
+    assert summary.filtered_out == 1 and not summary.failed and not summary.errors
+    assert not state.load_failed()
 
 
 def test_archive_config_three_layer_merge(tmp_path: Path) -> None:

@@ -20,6 +20,7 @@ from yt_dlp.postprocessor.common import PostProcessor
 from yt_dlp.postprocessor.ffmpeg import FFmpegSubtitlesConvertorPP
 
 from .bilibili.archiver import BilibiliArchiver, ExtendedProbeSummary
+from .bilibili.client import BilibiliAuthError, BilibiliRiskControlError
 from .config import ResolvedTarget
 from .options import (
     ExtractM4APP,
@@ -729,11 +730,7 @@ class SyncEngine:
             dry_run=dry_run,
         )
 
-        run_videos = (
-            ("videos" in only)
-            if only is not None
-            else (target.platform != Platform.BILIBILI or target.archive.videos)
-        )
+        run_videos = "videos" in only if only is not None else target.archive.videos
 
         if run_videos and requested(target.media, target.platform):
             self._emit("probe_start", target=target)
@@ -873,13 +870,21 @@ class SyncEngine:
                 dry_run=dry_run,
                 refresh_comments=refresh_comments,
             )
-            for mod_name, mod_stats in ext_results.items():
-                summary.module_stats[mod_name] = mod_stats.to_dict()
-                summary.discovered += mod_stats.discovered
-                summary.already_archived += mod_stats.already_archived
-                summary.downloaded += mod_stats.saved
-                summary.failed += mod_stats.failed
-                summary.errors.extend(mod_stats.errors)
+        else:
+            from .youtube import sync_youtube
+
+            ext_results = sync_youtube(
+                self, target, only=only, limit_override=limit_override, full=full,
+                dry_run=dry_run, refresh_comments=refresh_comments,
+            )
+        for mod_name, mod_stats in ext_results.items():
+            summary.module_stats[mod_name] = mod_stats.to_dict()
+            summary.discovered += mod_stats.discovered
+            summary.filtered_out += mod_stats.closed
+            summary.already_archived += mod_stats.already_archived
+            summary.downloaded += mod_stats.saved
+            summary.failed += mod_stats.failed
+            summary.errors.extend(mod_stats.errors)
 
         return summary
 
@@ -919,10 +924,17 @@ class SyncEngine:
         *,
         target_ids: set[str] | None = None,
         dry_run: bool = False,
+        only: set[str] | None = None,
     ) -> list[TargetRunSummary]:
         records = self.state.load_failed()
+        modules = {
+            "video": "videos", "comment": "comments", "article": "articles", "dynamic": "dynamics",
+            "youtube_comment": "comments", "youtube_community": "community",
+        }
         grouped: dict[str, list[Any]] = {}
         for rec in records:
+            if only is not None and modules.get(rec.item_type, rec.item_type) not in only:
+                continue
             if target_ids and rec.target_id not in target_ids:
                 continue
             if rec.target_id not in targets_by_id:
@@ -953,7 +965,9 @@ class SyncEngine:
                     total=len(recs),
                     record=rec,
                 )
-                if rec.item_type == "video":
+                if rec.platform != target.platform.value:
+                    outcome, detail = "failed", "目标平台已变化，保留原失败任务"
+                elif rec.item_type == "video":
                     if local is None:
                         local = LocalFiles(target, self.state.read_archive_video_ids(tid))
                     item = _PlannedEntry(rec.url, rec.video_id, rec.title or "", "pending", retry=True)
@@ -966,8 +980,15 @@ class SyncEngine:
                         outcome, detail = self._sync_item(target, item)
                     if outcome != "failed":
                         self.state.remove_failure(tid, rec.url, item_type="video")
+                elif target.platform == Platform.YOUTUBE:
+                    from .youtube import retry_youtube
+
+                    outcome, detail = retry_youtube(self, target, rec)
                 else:
-                    outcome, detail = self.bili_archiver.retry_failed_item(target, rec)
+                    try:
+                        outcome, detail = self.bili_archiver.retry_failed_item(target, rec)
+                    except (BilibiliAuthError, BilibiliRiskControlError) as exc:
+                        outcome, detail = "failed", f"circuit:{type(exc).__name__}"
                 if outcome == "downloaded":
                     summary.downloaded += 1
                 elif outcome == "filtered":
@@ -985,6 +1006,9 @@ class SyncEngine:
                     outcome=outcome,
                     detail=detail,
                 )
+                if outcome == "failed" and detail.startswith("circuit:"):
+                    # Keep the remaining records for the next authenticated run.
+                    break
                 if idx < len(recs):
                     self._sleep_between_items(target)
 
