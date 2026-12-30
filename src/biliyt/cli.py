@@ -19,7 +19,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from . import __version__
-from .config import AppConfig, ResolvedTarget, load_config, resolve_target
+from .config import AppConfig, ResolvedTarget, load_config, offline_targets, resolve_target
 from .platform import Platform
 from .state import StateStore, SyncLockError
 
@@ -237,7 +237,10 @@ def probe(
     console.print(summary_table)
 
 
-_VALID_ONLY_MODULES = {"profile", "videos", "dynamics", "articles", "favorites", "comments"}
+_VALID_ONLY_MODULES = {
+    "profile", "videos", "dynamics", "articles", "favorites", "comments",
+    "music", "comment_images", "card_images", "community",
+}
 
 
 def _parse_only_modules(raw: str | None) -> set[str] | None:
@@ -261,14 +264,14 @@ def sync(
     only: Optional[str] = typer.Option(
         None,
         "--only",
-        help="仅运行指定模块，逗号分隔（profile,videos,dynamics,articles,favorites,comments）",
+        help="仅运行指定模块，逗号分隔（" + ",".join(sorted(_VALID_ONLY_MODULES)) + "）",
     ),
     full: bool = typer.Option(False, "--full", help="全量回溯并补齐已选的缺失文件（可用 --limit 分批）"),
     refresh_comments: bool = typer.Option(False, "--refresh-comments", help="强制刷新已归档条目的精选评论"),
     dry_run: bool = typer.Option(False, "--dry-run", help="演练模式：预览候选条目，不实际下载"),
     retry_failed: bool = typer.Option(False, "--retry-failed", help="仅重试 state/failed.jsonl 中的历史失败条目"),
 ) -> None:
-    """增量同步目标用户视频与 B 站全量内容（支持 dry-run、分模块与历史失败重试）。"""
+    """同步两站视频及选定的音乐、图文、评论和图片，支持预览、补缺和失败重试。"""
     from .db import ArchiveDB
     from .downloader import SyncEngine, build_run_report
 
@@ -370,6 +373,7 @@ def sync(
                     targets_by_id,
                     target_ids=set(target) if target else None,
                     dry_run=dry_run,
+                    only=only_modules,
                 )
                 mode = "retry_failed_dry_run" if dry_run else "retry_failed"
             else:
@@ -485,6 +489,7 @@ def status(
     table.add_column("启用", no_wrap=True)
     table.add_column("视频", justify="right", style="green", no_wrap=True)
     table.add_column("动/专/评", justify="right", style="green", no_wrap=True)
+    table.add_column("音乐/社区", justify="right", no_wrap=True)
     table.add_column("失败", justify="right", style="red", no_wrap=True)
     table.add_column("输出目录", style="dim")
 
@@ -501,6 +506,7 @@ def status(
             "是" if t.enabled else "[dim]否[/dim]",
             str(archived_n),
             f"{dyn_n}/{art_n}/{cmt_n}",
+            f"{state.count_namespace_archive(t.id, 'music')}/{state.count_namespace_archive(t.id, 'community')}",
             str(failed_n),
             str(t.download_dir),
         )
@@ -527,12 +533,13 @@ def _resolve_state_dir(config: Path) -> tuple[AppConfig, Path, Path]:
 @db_app.command("stats")
 def db_stats(
     config: Path = typer.Option(Path("config.yaml"), "--config", "-c", help="配置文件路径"),
+    state_dir: Optional[Path] = typer.Option(None, "--state-dir", help="直接读取指定索引目录，不加载配置"),
 ) -> None:
     """查看 SQLite 归档数据库体积与各表统计行数。"""
     from .db import ArchiveDB
 
     try:
-        _, _, state_dir = _resolve_state_dir(config)
+        state_dir = state_dir.expanduser().resolve() if state_dir else _resolve_state_dir(config)[2]
     except Exception as exc:
         console.print(f"[red]加载配置失败:[/red] {exc}")
         raise typer.Exit(code=1)
@@ -562,8 +569,14 @@ def db_stats(
         "sync_runs": "sync_runs (同步日志)",
         "search_fts": "search_fts (全文检索索引项)",
     }
-    for key, label in labels.items():
-        table.add_row(label, str(info["counts"].get(key, 0)))
+    labels.update({
+        "audio": "独立音乐", "audio_assets": "音乐附件", "card_images": "卡片封面引用",
+        "comment_images": "评论图片引用", "community_posts": "社区帖", "community_images": "社区配图",
+        "youtube_comments": "YouTube 评论及回复", "youtube_comment_status": "YouTube 评论区状态",
+        "youtube_comment_sections": "YouTube 评论快照", "image_sources": "图片来源", "image_evidence": "图片缺失证据",
+    })
+    for key, count in info["counts"].items():
+        table.add_row(labels.get(key, key), str(count))
 
     console.print(table)
     console.print(f"[dim]数据库路径: {info['db_path']}[/dim]")
@@ -571,7 +584,9 @@ def db_stats(
 
 @db_app.command("rebuild")
 def db_rebuild(
-    config: Path = typer.Option(Path("config.yaml"), "--config", "-c", help="配置文件路径"),
+    config: Optional[Path] = typer.Option(None, "--config", "-c", help="配置文件路径，默认 config.yaml"),
+    downloads: Optional[Path] = typer.Option(None, "--downloads", help="直接读取标准目录，无需配置文件"),
+    state_dir: Optional[Path] = typer.Option(None, "--state-dir", help="与 --downloads 一起使用，指定索引输出目录"),
     target: Optional[list[str]] = typer.Option(None, "--target", "-t", help="仅重建指定 target id（可多次传入）"),
     reset: bool = typer.Option(False, "--reset", help="清空并重建全库（不可与 --target 同用）"),
 ) -> None:
@@ -582,18 +597,22 @@ def db_rebuild(
         console.print("[red]参数错误: --reset 为全库重建，不可与 --target 同用。[/red]")
         raise typer.Exit(code=1)
     try:
-        cfg, base_dir, targets = _load_and_select_targets(
-            config, target_ids=target, include_disabled=True
-        )
+        if downloads is not None:
+            if config is not None or state_dir is None:
+                raise ValueError("--downloads 需指定 --state-dir，且不可与 --config 同用")
+            targets = offline_targets(downloads, state_dir, target)
+            state_dir = targets[0].state_dir
+        else:
+            if state_dir is not None:
+                raise ValueError("--state-dir 需与 --downloads 一起使用")
+            cfg, base_dir, targets = _load_and_select_targets(
+                config or Path("config.yaml"), target_ids=target, include_disabled=True
+            )
+            state_dir = targets[0].state_dir if targets else (base_dir / cfg.paths.state_dir).resolve()
     except Exception as exc:
         console.print(f"[red]加载配置失败:[/red] {exc}")
         raise typer.Exit(code=1)
 
-    state_dir = (
-        targets[0].state_dir
-        if targets
-        else (base_dir / cfg.paths.state_dir).resolve()
-    )
     db_path = state_dir / "biliyt.db"
 
     table = Table(title="SQLite 离线重建汇总")
@@ -634,33 +653,43 @@ def db_rebuild(
         )
 
     console.print(table)
+    for t in targets:
+        extras = {k: n for k, n in results[t.id].items() if n and k not in {
+            "profiles", "videos", "dynamics", "articles", "favorites", "comments",
+        }}
+        if extras:
+            console.print(f"{t.id}  " + "  ".join(f"{k}={n}" for k, n in extras.items()))
     console.print(
         f"[dim]数据库: {st['db_path']} ({st['size_bytes'] / 1024:.1f} KB) | "
         f"全文索引条目: {st['counts'].get('search_fts', 0)}[/dim]"
     )
+    if downloads is not None and errors:
+        console.print(f"[yellow]归档重建有 {len(errors)} 个异常，已保留可用记录。[/yellow]")
+        raise typer.Exit(code=2)
 
 
-_VALID_SEARCH_KINDS = {"video", "subtitle", "dynamic", "article", "comment"}
+_VALID_SEARCH_KINDS = {"video", "subtitle", "dynamic", "article", "comment", "audio", "community", "youtube_comment"}
 
 
 @app.command()
 def search(
     query: str = typer.Argument(..., help="检索关键词（支持中文子串与空格分隔多词）"),
     config: Path = typer.Option(Path("config.yaml"), "--config", "-c", help="配置文件路径"),
+    state_dir: Optional[Path] = typer.Option(None, "--state-dir", help="直接读取指定索引目录，不加载配置"),
     target: Optional[str] = typer.Option(None, "--target", "-t", help="仅搜索指定 target id"),
     kind: Optional[str] = typer.Option(
         None,
         "--kind",
         "-k",
-        help="按内容类型过滤，逗号分隔（video,subtitle,dynamic,article,comment）",
+        help="按内容类型过滤，逗号分隔（" + ",".join(sorted(_VALID_SEARCH_KINDS)) + "）",
     ),
     limit: int = typer.Option(20, "--limit", "-n", min=1, max=200, help="最多返回条数"),
 ) -> None:
-    """在本地 SQLite 归档库中跨视频、字幕、动态、专栏与评论全文检索。"""
+    """在本地跨视频、字幕、音乐、动态、专栏、社区帖和两站评论检索。"""
     from .db import ArchiveDB
 
     try:
-        _, _, state_dir = _resolve_state_dir(config)
+        state_dir = state_dir.expanduser().resolve() if state_dir else _resolve_state_dir(config)[2]
     except Exception as exc:
         console.print(f"[red]加载配置失败:[/red] {exc}")
         raise typer.Exit(code=1)

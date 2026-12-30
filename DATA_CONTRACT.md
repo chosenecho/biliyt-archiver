@@ -1,6 +1,6 @@
 # biliyt 归档数据规范
 
-供下游归档仓库、检索服务和后处理程序使用。本文描述当前实现实际写出的文件。例子使用测试数据，省略了部分平台扩展字段。各节的示例可以独立读取。
+供下游归档仓库、检索服务和后处理程序使用。所有采集成果都在同一个目标根下。示例使用测试数据，省略部分平台扩展字段，各节可以独立读取。
 
 **接收方需要每个目标的归档目录，以及目录与 `platform`、`target_id` 的对应关系。** 默认布局可从路径推断这两个标识。自定义目录时由交付方提供对应关系，无需传递含凭据的配置。要关联到平台账号，可另附公开的 UID 或频道 ID。
 
@@ -10,6 +10,7 @@
 | 怎么解析视频、分 P、音频、封面、元数据、字幕和弹幕 | [视频与伴随文件](#3-视频与伴随文件) |
 | 怎么解析 B 站扩展归档 | [主页与合集](#4-主页与合集)、[动态](#5-动态)、[专栏](#6-专栏)、[收藏夹](#7-收藏夹)、[评论与回复](#8-评论与回复) |
 | 怎么处理新文件、补充下载、重复导入和刷新 | [下游接收与更新](#9-下游接收与更新) |
+| 怎么接收独立音乐、评论配图、卡片封面、YouTube 精选评论和社区帖 | [音乐图片与社区内容](#13-音乐图片与社区内容) |
 | 怎么看失败原因、报告和本地索引 | [同步状态](#10-同步状态)、[SQLite 检索索引](#11-sqlite-检索索引) |
 
 ## 1. 交付边界
@@ -24,6 +25,8 @@
 
 ### 独立交付、解析与检索
 
+标准布局可直接执行 `biliyt db rebuild --downloads ./downloads --state-dir ./restored-index`。从目录读取平台和目标 ID，B 站旧评论需要补充判断 UP 主身份时只参考主页中的 UID，不从文件夹名称猜测。输出目录须在下载树外，推荐使用空目录。此模式遇到解析异常会保留可用行、报告异常并返回退出码 2。自定义目录映射仍通过配置指定。
+
 下表中的文件都能单独交付。接收方应保留原始文件，即使本地 SQLite 无法为它建立记录。表中重建能力以目标目录内的标准相对路径、有效标识和可解析内容为前提。
 
 | 单独交付的文件 | 可直接读取的内容 | 本项目离线重建结果 |
@@ -37,6 +40,7 @@
 | `profile.json`、收藏夹 JSON | 主页或单个收藏夹快照 | 各自建立结构记录，无独立全文记录 |
 | `collections.json` | 合集和系列数组 | 仅在主页对象缺少合集时辅助重建 |
 | 各类 Markdown | 可读正文、摘要、链接或清单 | 单独提供时不创建业务行，和 JSON 同时存在时能辅助索引 |
+| 音乐详情、附件登记、图片映射、YouTube 评论正文和状态、社区帖 | 见第 13 节 | 分别重建结构表，音乐、评论和社区帖还可检索 |
 
 例如只交付 `articles/旧目录/article.json`，其中 `{"cv_id":"7","meta":{"summary":"摘要"},"html_text":"<p>正文关键词</p>"}` 可搜到“正文关键词”。重建不会创建 Markdown。只交付 `article.md` 时仍可直接阅读。
 
@@ -85,7 +89,10 @@ R/
 ├── favorites/
 │   ├── index.md
 │   └── fav_<media_id>_<安全标题>.json 和同名 .md
-└── comments/<type>-<oid>.json 和同名 .md
+├── comments/<type>-<oid>.json 和同名 .md     B 站
+├── audio/、comment_images/、card_images/     B 站
+├── comments/<视频 ID>.json 和同名 .md、status/<视频 ID>.json   YouTube
+└── community/<帖子 ID>/post.json、post.md、images/             YouTube
 ```
 
 两个平台都可生成媒体组。其余五个目录由 B 站扩展模块生成。切换布局不会统一迁移旧文件，接收端应递归扫描实际目录。不要只扫描 `videos/` 或只处理带视频的目录。
@@ -473,6 +480,8 @@ yt-dlp 默认清理部分内部字段。不要依赖 `filepath`、`requested_for
 
 ## 8. 评论与回复
 
+本节描述 B 站评论。YouTube 精选评论的载体、主键、回复结构和取样范围见[音乐图片与社区内容](#13-音乐图片与社区内容)。
+
 ### 8.1 存放位置与载体
 
 播放列表级 `.info.json` 可以有同名 `.comments.json`。即便播放列表不计入分 P 视频数量，也应使用它的标题、稿件号和页面地址恢复旧评论的关联。
@@ -650,7 +659,7 @@ UTF-8 文本，每行一个记录。视频文件通常是 `<extractor> <id>`。�
 | `target_id`、`platform`、`url` | str | 目标 ID、平台、失败对象的来源地址。 |
 | `video_id`、`title` | str? | 对象标识和标题。非视频任务也使用 `video_id` 保存动态 ID、`cv…` 或评论载体键。 |
 | `error`、`attempts`、`failed_at` | str、int、str | 最近错误、记录失败的累计次数（初始 1）、最近失败的 UTC 时间。 |
-| `item_type` | str | `video`、`dynamic`、`article`、`comment`，旧记录省略时按 `video`。 |
+| `item_type` | str | `video`、`dynamic`、`article`、`comment`、`music`、`comment_images`、`card_images`、`youtube_comment`、`youtube_community`，旧记录省略时按 `video`。 |
 | `extra` | obj | 类型特有的重试上下文，默认空对象。 |
 
 | `item_type` | `extra` 的字段 |
@@ -658,7 +667,10 @@ UTF-8 文本，每行一个记录。视频文件通常是 `<extractor> <id>`。�
 | `video` | 通常为 `{}`，具体补哪些内容在重试时重新判断。 |
 | `dynamic` | `dynamic_id` 为字符串。补图失败另有 `image_source`，指向目标内对应的 JSON。 |
 | `article` | `cv_id` 为不带前缀的字符串，`meta` 为专栏列表对象。补图失败也可含 `image_source`。 |
-| `comment` | `carrier_kind` 为 `videos/articles/dynamics` 等原始类别，`oid` 为字符串，`rtype` 为整数，`title`、`json_path`、`md_path`、`archive_key` 均为字符串。路径通常相对 `R`，历史数据可能为绝对路径。与成品的单数 `carrier_kind` 和 `type` 区分。 |
+| `comment` | `carrier_kind` 为 `videos/articles/dynamics/music` 等原始类别，`oid` 为字符串，`rtype` 为整数，`title`、`json_path`、`md_path`、`archive_key` 均为字符串。路径通常相对 `R`，历史数据可能为绝对路径。与成品的单数 `carrier_kind` 和 `type` 区分。 |
+| `music` | 使用 `video_id` 中的 AU 标识及作品地址重试。 |
+| `comment_images`、`card_images` | 用来源摘要查找映射，队列地址采用 `biliyt://image/<来源摘要>`。 |
+| `youtube_comment`、`youtube_community` | 已知时保留 `channel`，`video_id` 分别存视频或帖子 ID，列表失败时可为空。 |
 
 队列按 `(target_id, item_type, url)` 合并，重复失败更新字段、合并 `extra` 并递增次数。成功处理的记录可被移除。模块级接口错误、主页和收藏夹等失败不一定进入队列，故队列长度与报告失败数可不同。
 
@@ -704,8 +716,9 @@ UTF-8 文本，每行一个记录。视频文件通常是 `<extractor> <id>`。�
 | `targets[].downloaded`、`.failed` | int | 新保存和失败的任务数量。分 P、图片或多个文件可合计为一个候选项。 |
 | `targets[].dry_run`、`.errors` | bool、str[] | 演练标志、目标级错误文本。 |
 | `targets[].module_stats` | obj | 模块名到统计对象的映射。可能为空，特别是重试。 |
-| `module_stats.<模块>` | obj | 每项有四个整数 `discovered`、`already_archived`、`saved`、`failed`。键可为 `videos`、`profile`、`dynamics`、`articles`、`favorites`、`comments`、`circuit_breaker`。最后一项表示鉴权或风控中断。 |
-| `module_stats.comments.closed` | int? | 普通同步中确认关闭的评论区数，非零时提供。计入目标 `filtered_out`，不计入保存和失败。重试报告沿用目标跳过数。 |
+| `module_stats.<模块>` | obj | 每项有四个整数 `discovered`、`already_archived`、`saved`、`failed`。键可为 `videos`、`profile`、`dynamics`、`articles`、`favorites`、`comments`、`music`、`comment_images`、`card_images`、`community`、`circuit_breaker`。最后一项表示鉴权或风控中断。 |
+| `module_stats.comments.closed` | int? | 已确认关闭或访问受限的评论区数。非零时提供，计入目标 `filtered_out`。具体结论看平台状态。 |
+| `module_stats.comment_images.closed`、`module_stats.card_images.closed` | int? | 依据有效缺失证据跳过的图片来源数。图片按来源计数，多个来源可复用同一对象。 |
 
 例如发现 2 个评论区，保存 1 个，另 1 个已关闭，评论模块报告为 `{"discovered":2,"already_archived":0,"saved":1,"failed":0,"closed":1}`。旧报告没有单独统计关闭数，读取时可按 0 展示。下游无需修改评论原件或重建评论索引。
 
@@ -799,6 +812,7 @@ UTF-8 文本，每行一个记录。视频文件通常是 `<extractor> <id>`。�
 | `raw_json` | TEXT? | info.json 对象 |
 | `archived_at` | TEXT | 行首次建档时间 |
 | `updated_at` | TEXT | 行更新时间 |
+| `audio_relpath` | TEXT? | 同名视频音轨，优先 M4A。独立 AU 音乐另见 audio 表。 |
 
 ### `dynamics` 动态
 
@@ -953,11 +967,190 @@ UTF-8 文本，每行一个记录。视频文件通常是 `<extractor> <id>`。�
 | `dynamic` | 动态 ID | 对应 `dynamic.json`。 |
 | `article` | `cv<cv_id>` | 对应 `article.json`。 |
 | `comment` | `<carrier_kind>:<oid>:<rpid>` | 所在评论包的 JSON。多条命中可指向同一个文件。 |
+| `audio` | `au<数字>` | 音乐详情。 |
+| `youtube_comment` | `<视频 ID>:<评论 ID>` | 精选评论包。 |
+| `community` | 帖子 ID | `post.json`。 |
 
 - `ArchiveDB.search()` 返回 `SearchHit` 列表。每项有八个字符串字段 `target_id`、`kind`、`item_id`、`title`（展示标题）、`snippet`（匹配片段）、`published_at`、`source_url`、`local_path`。未知链接和路径可为空串，日期可为 `unknown`。读取前检查路径和文件是否存在。
 - 字幕全文索引扫描 SRT、VTT。`videos` 中代表字幕优先选择 `ai-zh.srt`、`zh-Hans.srt`、`zh-CN.srt`、`zh.srt`、`zh-Hant.srt`、`en.srt`，其他匹配项靠后。全文表按字幕路径区分语言。检索文本会去除部分时间码、标记和相邻重复行，不能据此重建字幕。
 - 主页和收藏夹写结构表，没有对应的全文检索类型。仅有音视频、弹幕或图片也不保证生成可搜索的行。视频同伴文件自动定位范围比补缺扫描窄，默认只寻找同名 MP4、MKV、WebM 和 JPG、PNG、WebP。
-- `ArchiveDB.stats()` 返回 `db_path`（字符串）、`size_bytes`（整数字节数）、`counts`（除迁移记录以外的上述表名到整数行数的映射）。`rebuild_target_from_disk()` 返回 `profiles`、`videos`、`subtitles`、`dynamics`、`articles`、`favorites`、`comments` 七个整数计数。二者均为程序内返回值，不另写 JSON 文件。
+- `ArchiveDB.stats()` 返回 `db_path`（字符串）、`size_bytes`（整数字节数）、`counts`（除迁移记录以外的上述表名到整数行数的映射）。`rebuild_target_from_disk()` 返回 `profiles`、`videos`、`subtitles`、`dynamics`、`articles`、`favorites`、`comments` 以及下列 11 张扩展表各自的整数计数。二者均为程序内返回值，不另写 JSON 文件。
+
+扩展表的来源和关联规则见第 13 节。表内 `relpath` 及以 `_relpath` 结尾的字段均相对 R。`raw_json` 是用于建索引的对象，恢复以源文件为准。
+
+### `audio` 独立音乐
+
+| 字段 | SQLite 类型 |
+|---|---|
+| `target_id` | TEXT PK |
+| `audio_id` | TEXT PK |
+| `uid` | TEXT? |
+| `title` | TEXT? |
+| `intro` | TEXT? |
+| `duration` | REAL? |
+| `dynamic_id` | TEXT? |
+| `rtype` | INTEGER? |
+| `oid` | TEXT? |
+| `registered` | INTEGER |
+| `detail_relpath` | TEXT? |
+| `media_relpath` | TEXT? |
+| `cover_relpath` | TEXT? |
+| `raw_json` | TEXT? |
+
+### `audio_assets` 音乐登记文件
+
+| 字段 | SQLite 类型 |
+|---|---|
+| `target_id` | TEXT PK |
+| `audio_id` | TEXT |
+| `relpath` | TEXT PK |
+| `size` | INTEGER? |
+| `sha256` | TEXT? |
+| `status` | TEXT |
+
+### `image_sources` 图片来源和对象
+
+| 字段 | SQLite 类型 |
+|---|---|
+| `target_id` | TEXT PK |
+| `scope` | TEXT PK |
+| `url_sha256` | TEXT PK |
+| `status` | TEXT |
+| `relpath` | TEXT? |
+| `sha256` | TEXT? |
+| `size` | INTEGER? |
+| `width` | INTEGER? |
+| `height` | INTEGER? |
+| `reason` | TEXT? |
+| `evidence_relpath` | TEXT? |
+| `evidence_sha256` | TEXT? |
+
+### `image_evidence` 不可用图片证据
+
+| 字段 | SQLite 类型 |
+|---|---|
+| `target_id` | TEXT PK |
+| `scope` | TEXT PK |
+| `url_sha256` | TEXT PK |
+| `kind` | TEXT PK |
+| `relpath` | TEXT? |
+| `sha256` | TEXT? |
+| `size` | INTEGER? |
+| `decoded` | INTEGER? |
+| `width` | INTEGER? |
+| `height` | INTEGER? |
+| `status` | TEXT? |
+
+### `comment_images` 评论图片引用
+
+| 字段 | SQLite 类型 |
+|---|---|
+| `target_id` | TEXT PK |
+| `scope` | TEXT PK |
+| `url_sha256` | TEXT PK |
+| `ref_index` | INTEGER PK |
+| `rtype` | INTEGER |
+| `oid` | TEXT |
+| `rpid` | TEXT |
+| `position` | INTEGER |
+| `width` | INTEGER? |
+| `height` | INTEGER? |
+
+### `card_images` 卡片封面引用
+
+| 字段 | SQLite 类型 |
+|---|---|
+| `target_id` | TEXT PK |
+| `scope` | TEXT PK |
+| `url_sha256` | TEXT PK |
+| `ref_index` | INTEGER PK |
+| `dynamic_id` | TEXT |
+| `origin` | TEXT |
+| `kind` | TEXT |
+| `position` | INTEGER |
+
+### `youtube_comment_sections` YouTube 评论包
+
+| 字段 | SQLite 类型 |
+|---|---|
+| `target_id` | TEXT PK |
+| `video_id` | TEXT PK |
+| `channel` | TEXT? |
+| `title` | TEXT? |
+| `at` | TEXT? |
+| `relpath` | TEXT |
+| `received` | INTEGER? |
+| `scanned_roots` | INTEGER? |
+| `duplicates` | INTEGER? |
+| `not_selected` | INTEGER? |
+| `reply_count` | INTEGER? |
+| `replies_at_request_limit` | INTEGER? |
+| `max_depth` | INTEGER? |
+| `raw_json` | TEXT? |
+
+### `youtube_comments` YouTube 评论及回复
+
+| 字段 | SQLite 类型 |
+|---|---|
+| `target_id` | TEXT PK |
+| `video_id` | TEXT PK |
+| `comment_id` | TEXT PK |
+| `parent` | TEXT |
+| `depth` | INTEGER |
+| `position` | INTEGER |
+| `is_pinned` | INTEGER? |
+| `root_position` | INTEGER? |
+| `text` | TEXT? |
+| `author` | TEXT? |
+| `author_id` | TEXT? |
+| `time_text` | TEXT? |
+| `timestamp` | INTEGER? |
+| `raw_json` | TEXT? |
+
+### `youtube_comment_status` YouTube 评论区状态
+
+| 字段 | SQLite 类型 |
+|---|---|
+| `target_id` | TEXT PK |
+| `video_id` | TEXT PK |
+| `channel` | TEXT? |
+| `at` | TEXT? |
+| `status` | TEXT? |
+| `partial` | INTEGER? |
+| `sort_unconfirmed` | INTEGER? |
+| `capped` | INTEGER? |
+| `reported` | INTEGER? |
+| `relpath` | TEXT |
+| `raw_json` | TEXT? |
+
+### `community_posts` 社区帖子
+
+| 字段 | SQLite 类型 |
+|---|---|
+| `target_id` | TEXT PK |
+| `post_id` | TEXT PK |
+| `channel` | TEXT? |
+| `author` | TEXT? |
+| `text` | TEXT? |
+| `published_relative` | TEXT? |
+| `observed_at` | TEXT? |
+| `url` | TEXT? |
+| `relpath` | TEXT |
+| `raw_json` | TEXT? |
+
+### `community_images` 社区帖图片
+
+| 字段 | SQLite 类型 |
+|---|---|
+| `target_id` | TEXT PK |
+| `post_id` | TEXT |
+| `relpath` | TEXT PK |
+| `size` | INTEGER? |
+| `position` | INTEGER? |
+| `sha256` | TEXT? |
+| `width` | INTEGER? |
+| `height` | INTEGER? |
+| `status` | TEXT |
 
 ## 12. 实现对照
 
@@ -968,3 +1161,82 @@ UTF-8 文本，每行一个记录。视频文件通常是 `<extractor> <id>`。�
 | 主页、动态、专栏、收藏夹、评论及原始对象 | [archiver.py](src/biliyt/bilibili/archiver.py)、[client.py](src/biliyt/bilibili/client.py) |
 | Markdown、图片名及 BV 与数字稿件号的关联 | [render.py](src/biliyt/bilibili/render.py)、[identifiers.py](src/biliyt/bilibili/identifiers.py) |
 | 状态、报告、索引和 CLI 行为 | [state.py](src/biliyt/state.py)、[db.py](src/biliyt/db.py)、[cli.py](src/biliyt/cli.py) |
+| 音乐、评论图片、卡片封面 | [music.py](src/biliyt/bilibili/music.py)、[attachments.py](src/biliyt/bilibili/attachments.py) |
+| YouTube 评论与社区帖、两站扩展索引 | [youtube/](src/biliyt/youtube/)、[extra_index.py](src/biliyt/extra_index.py) |
+
+## 13. 音乐图片与社区内容
+
+### 13.1 来源与路径
+
+所有路径均相对第 2 节的目标根 R。配置决定同步时采集的内容，离线重建按已有文件识别，不依赖模块开关。常规视频封面按第 3 节处理，主页、动态和专栏正文配图按第 4–6 节处理。
+
+| R 下路径 | 主程序模块 | 关系来源 |
+|---|---|---|
+| `audio/` | `music` | 详情、登记及作品文件 |
+| `comment_images/` | `comment_images` | 评论区、评论 ID、图片位置 |
+| `card_images/` | `card_images` | 承载动态、来源和卡片类别 |
+| `comments/` 和其下的 `status/` | YouTube `comments` | 视频 ID、评论 ID 与父 ID |
+| `community/` | YouTube `community` | 频道、帖子 ID 和配图位置 |
+
+运行日志、网络诊断、失败队列、Cookie 和本地派生数据库不属于内容。单独交付某一类时，保留其在 R 下的相对路径。
+
+### 13.2 B 站独立音乐
+
+已观察到的成品为 `audio/au<数字>/au<数字>.m4a`、同名 `.json` 和同目录 `cover.jpg`。识别实际封面扩展名。详情来自音频稿件，`id` 为数字稿件号，`uid` 为投稿人，另有 `title`、`intro`、`cover`、`duration`、`lyric`、`statistic` 等开放字段。保留原对象。不能根据详情里的链接断言存在本地歌词或视频。独立音乐不计为 BV 分 P 音轨。 新采音乐的扩展名按探测到的容器选择，歌词存在时保留为 `lyrics.lrc`。
+
+`audio/registry.json` 的 `total` 对应 `items` 长度。每项的 `id` 带 `au` 前缀，`owner` 对应详情的 `uid`，`title` 是标题，`dynamic` 为关联动态 ID，`comment_key` 用冒号连接 B 站评论的类型与对象号，`probe` 为探测结果。仅按登记的关系关联，不能从标题推断。`files` 的键相对 **audio 目录**，值包含 `size` 和文件字节的 `sha256`。登记中的动态与评论可分开交付。缺少登记时保留文件并标注缺少关系证据。
+
+例如登记项片段 `{"id":"au42","owner":7,"comment_key":"14:42","dynamic":"93"}` 将作品关联到评论区 `(14,"42")` 和动态 `"93"`。文件键 `au42/au42.m4a` 定位到 `R/audio/au42/au42.m4a`。
+
+### 13.3 B 站评论配图和卡片封面
+
+两类文件各有自己的根目录 `F`，分别为 `R/comment_images` 和 `R/card_images`。同一张图片可被多次引用。以下关系不依赖 SQLite。
+
+1. `F/links.json` 是按来源 URL 分组的对象，每个值是有序引用数组。以文件中的原始键字符串编码为 UTF-8 求 SHA-256，得到 `url_sha256`。不要再次改写查询串或重新规范化 URL。
+2. 评论图片来自精选根评论及其回复的 `content.pictures`。每个引用含 `section`、`rpid`、`position`、`width`、`height`。例如 `{"section":"1:52","rpid":"101","position":2,"width":640,"height":480}` 指评论区 `(1,"52")` 中评论 `"101"` 的第 2 张图。序号从 1 开始，来源宽高允许缺失或为空。相同评论在多个分组中出现时按评论区和评论 ID 识别。
+3. 卡片引用是三元素数组 `[动态ID,来源,卡片类别]`，例如 `["93","forwarded","live"]`。来源为 `author` 或 `forwarded`，动态 ID 始终是承载这次引用的动态。已见类别有 `live`、`ugc`、`music`。按原顺序保留重复引用。索引按相同三元组在映射中的出现次序从 1 计数，原数组没有第四个位置字段。关联封面不证明相关作品已归档或属于目标作者。
+4. `F/images.jsonl` 每行包含 `url_sha256`、`sha256`、`path`、`size`、`width`、`height`。用前者匹配来源，用后者核对实际文件字节。`path` 相对 F，形式为 `objects/<内容摘要前两位>/<内容摘要>.<实际扩展名>`。多个来源可以共享同一对象。按实际路径读取，不从来源 URL 猜扩展名。
+5. 若提供 `F/unavailable.json`，以来源摘要查找 `reason`、`evidence`、`evidence_sha256`。证据路径相对 F。证据可能分别登记 `original`、`preview`、`render`，文件项可含 `path`、`bytes`、`sha256`、`decoded`、`width` 和 `height`。缺失、截断的原件和可解码的预览分开报告。没有成功记录或缺失证据的引用保持未决。
+
+来源映射和证据可能含敏感链接。仅在获准的交付范围内处理。独立图片仍可按路径保存，缺失映射时不推断归属。公开分发不能直接照搬内部映射和诊断文件。
+
+### 13.4 YouTube 精选评论
+
+`comments/<视频 ID>.json` 的 `id` 与文件名中的完整视频 ID 相同。`channel` 是频道 ID，`title` 为视频标题，`at` 为采集时间，`published_time_source` 说明发布时间来源。同名 Markdown 便于阅读，结构化处理以 JSON 为准。此格式和 B 站 `comments/<type>-<oid>.json` 按目标平台区分。
+
+| 字段 | 含义 |
+|---|---|
+| `policy` | 实采值为 `{"sort":"top","pinned":true,"top_non_pinned":50,"max_root_scan":51,"reply_request_per_thread":20,"only_available":true}`。只覆盖平台返回的精选范围。 |
+| `pinned`、`top` | 置顶和选中的非置顶主评论 ID 数组，两者互斥。保留顺序。 |
+| `comments` | 按所选主评论及其回复展开的对象数组。键为视频 ID 与评论 `id`。主评论的 `parent` 为字符串 `root`，回复指向同一视频内的直接父评论 ID。允许多层，校验父项存在且无环。 |
+| `received`、`scanned_roots` | 实际接收数量和去重后扫描的主评论数。 |
+| `duplicates`、`not_selected` | 重复条目数、未选中的评论及回复数。两者与 `comments` 长度之和等于 `received`。 |
+| `reply_count`、`replies_at_request_limit`、`max_depth` | 已收回复数、直接回复达到请求上限的入选主线程数、最大深度。主评论深度为 0。 |
+
+评论对象的必要关联字段为 `id` 和 `parent`。实际保留的可选字段有 `text`、`author`、`author_id`、`author_is_uploader`、`author_is_verified`、`like_count`、`is_favorited`、`is_pinned`、`_time_text`、`timestamp`。保留平台相对时间文本。提取器估算的时间戳不能作为精确发布时间。
+
+例如以下片段包含一个主评论和一条回复。
+
+```json
+{
+  "id": "demoVideo01",
+  "pinned": [],
+  "top": ["a"],
+  "comments": [{"id":"a","parent":"root"},{"id":"b","parent":"a"}],
+  "reply_count": 1
+}
+```
+
+每个有结论的视频可独立交付 `comments/status/<视频 ID>.json`，包含 `id`、`channel`、`at` 和 `status`。保留已有的 `partial`、`sort_unconfirmed`、`capped`、`reported`，缺失字段不推断为零或完整。状态 `saved` 和 `empty` 对应有内容和空的正文包。`closed`、`restricted`、`top_unavailable` 可以单独存在。热门只返回标题不算空评论。按视频 ID 关联，并核对采集时间，旧快照与新状态可能来自不同轮次。
+
+### 13.5 YouTube 社区帖
+
+`community/<帖子 ID>/post.json` 按 `channel` 和 `id` 识别。另有 `author`、`published_relative`、`text`、`runs`、`pictures`、`attached_kinds`、`url`、`observed_at`。最后一项是观测时间。`runs` 按正文顺序保存，可含 `text`、`channel`、`video`、`list` 和 `url`。已交付的纯文字帖中各段文字拼接为 `text`，`pictures` 和 `attached_kinds` 均为空数组。同目录 `post.md` 保存正文和帖子链接。
+
+有图时 `pictures` 保留来源描述。已下载图片登记在 `images[]` 中，字段为 `position`（从 1 开始）、`path`（相对帖子目录）、`sha256`、`size`、`width` 和 `height`。本地文件为 `images/<三位序号>-<内容摘要>.<扩展名>`。来源描述不能证明文件已保存。本轮真实样本为纯文字帖。
+
+### 13.6 独立接收与更新
+
+沿用第 9 节。按实际交付根、目标、相对路径和内容判断变化，保留未知键和未能关联的原件。同一帖子、评论包或登记表刷新时分别记录文件变化。不能把一次精选快照中不再出现的评论当成已删除。所有来自文件的路径必须限制在其声明的根内，无需联网访问正文中的 URL。
+
+分别报告可解析关系、缺件、冲突和不可公开项。重建只读归档文件，不能恢复平台未返回的内容或曾经使用的同步进度。

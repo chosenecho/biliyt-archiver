@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -70,6 +71,41 @@ def generate(root: Path) -> None:
         for module, stats in results.items():
             if stats.failed or not stats.saved:
                 raise ValueError(f"Sample generation failed for {module}: {stats.errors}")
+        _extra_sample(bili.download_dir, yt.download_dir)
+
+
+def _extra_sample(bili: Path, yt: Path) -> None:
+    def put(path, value):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = value if isinstance(value, bytes) else json.dumps(value).encode()
+        path.write_bytes(data)
+        return dict(size=len(data), sha256=hashlib.sha256(data).hexdigest())
+
+    dynamic = json.loads(next(bili.glob("dynamics/*/dynamic.json")).read_bytes())["id_str"]
+    thread = json.loads((bili / "comments/1-170002.json").read_bytes())
+    song = put(bili / "audio/au42/au42.json", dict(id=42, uid=7, title="音乐检索样本"))
+    put(bili / "audio/registry.json", dict(total=1, items=[
+        dict(id="au42", owner=7, dynamic=dynamic, comment_key="14:42", files={"au42/au42.json": song})
+    ]))
+    for folder, ref in [
+        ("comment_images", dict(section="1:170002", rpid=str(thread["pinned"][0]["rpid"]), position=1)),
+        ("card_images", [dynamic, "author", "music"]),
+    ]:
+        base = bili / folder
+        url = "https://example.invalid/fixture.png"
+        payload = b"synthetic-picture"
+        digest = hashlib.sha256(payload).hexdigest()
+        path = f"objects/{digest[:2]}/{digest}.png"
+        asset = put(base / path, payload)
+        put(base / "links.json", {url: [ref]})
+        put(base / "images.jsonl", dict(url_sha256=hashlib.sha256(url.encode()).hexdigest(),
+                                        path=path, width=1, height=1, **asset))
+    identity = dict(id="DemoVideo01", channel="UCdemo", at="2026-01-02T03:04:05+00:00")
+    put(yt / "comments/DemoVideo01.json", dict(**identity, top=["r"], pinned=[], comments=[
+        dict(id="r", parent="root", text="热门评论样本"), dict(id="c", parent="r", text="回复")
+    ]))
+    put(yt / "comments/status/DemoVideo01.json", dict(**identity, status="saved"))
+    put(yt / "community/Ug-demo/post.json", dict(id="Ug-demo", channel="UCdemo", text="社区检索样本"))
 
 
 def _inventory(root: Path) -> dict[str, Path]:
@@ -105,10 +141,15 @@ def verify(original: Path, restored: Path) -> int:
                 raise ValueError("\n".join(errors))
             counts = db.stats()["counts"]
             for table, count in {"profiles": 1, "videos": 3, "dynamics": 4, "articles": 1,
-                                 "comments": 28, "favorites": 1, "favorite_items": 1}.items():
+                                 "comments": 28, "favorites": 1, "favorite_items": 1,
+                                 "audio": 1, "audio_assets": 1, "comment_images": 1, "card_images": 1,
+                                 "image_sources": 2, "community_posts": 1, "youtube_comments": 2,
+                                 "youtube_comment_status": 1, "youtube_comment_sections": 1}.items():
                 if counts[table] != count:
                     raise ValueError(f"{table}: expected {count} rows, got {counts[table]}")
             for query, suffix in (("字幕检索样本", ".zh.srt"), ("Multilingual", ".en.vtt"),
+                                  ("热门评论样本", "DemoVideo01.json"), ("社区检索样本", "post.json"),
+                                  ("音乐检索样本", "au42.json"),
                                   ("同语异格式", ".zh.vtt"),
                                   ("字幕检索样本", "仅字幕.en.srt"), ("UP主亲自回复", "comments/1-170002.json"),
                                   ("最新动态", "dynamic.json"), ("专栏正文内容", "article.json")):

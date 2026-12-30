@@ -152,7 +152,7 @@ class ExtendedProbeSummary:
 
 @dataclass
 class _CommentCarrier:
-    kind: str  # "videos" | "dynamics" | "articles"
+    kind: str  # "videos" | "dynamics" | "articles" | "music"
     oid: str
     rtype: int
     title: str
@@ -1153,6 +1153,15 @@ class BilibiliArchiver:
                 or _parse_unix_datetime(item.get("release_timestamp"))
                 or _parse_upload_date(item.get("upload_date"))
             )
+        elif kind == "music":
+            oid = str(item.get("id") or "")
+            if not re.fullmatch(r"[1-9][0-9]*", oid):
+                return None
+            rtype = 14
+            key = f"dynamic:14:{oid}"  # Share progress with an existing music dynamic.
+            title = str(item.get("title") or f"au{oid}")
+            url = f"https://www.bilibili.com/audio/au{oid}"
+            published = _parse_unix_datetime(item.get("passtime"))
         elif kind == "articles":
             meta = item.get("meta") or item
             oid = str(item.get("cv_id") or meta.get("id") or "")
@@ -1182,15 +1191,20 @@ class BilibiliArchiver:
         self, target: ResolvedTarget, client: BilibiliWebClient, uid: int, full: bool,
         synced_feeds: set[str], stats: ExtendedModuleStats,
     ) -> Iterator[_CommentCarrier]:
+        from .music import music_items
+
         root = target.download_dir
         enabled = set(target.archive.comments.targets)
         seen: set[tuple[int, str]] = set()
-        for kind in ("videos", "articles", "dynamics"):
-            if kind not in enabled:
+        music_sidecars: dict[str, Path] = {}
+        for kind in ("videos", "articles", "dynamics", "music"):
+            if kind not in enabled and not (kind == "dynamics" and "music" in enabled):
                 continue
             if kind == "videos":
                 files = [p for folder in (root, root / "videos")
                          for p in sorted(folder.glob("*.info.json"), reverse=True)]
+            elif kind == "music":
+                files = sorted((root / "audio").glob("au*/au*.json"))
             else:
                 files = sorted((root / kind).glob(f"*/{kind[:-1]}.json"), reverse=True)
             if kind == "videos":
@@ -1204,13 +1218,23 @@ class BilibiliArchiver:
                 if not isinstance(item, dict):
                     continue
                 name = file.name.removesuffix(".info.json") + ".comments.json" if kind == "videos" else "comments.json"
-                carrier = self._comment_carrier(root, kind, item, file.with_name(name))
+                if kind == "music":
+                    if file.stem != file.parent.name or file.stem != f"au{item.get('id')}" or str(item.get("uid")) != str(uid):
+                        continue
+                    carrier = self._comment_carrier(root, kind, item, music_sidecars.get(str(item["id"])))
+                else:
+                    carrier = self._comment_carrier(root, kind, item, file.with_name(name))
+                    if kind not in enabled:
+                        if carrier and carrier.rtype == 14 and carrier.json_path.is_file():
+                            music_sidecars[carrier.oid] = carrier.json_path
+                        continue
                 if carrier and (carrier.rtype, carrier.oid) not in seen:
                     seen.add((carrier.rtype, carrier.oid))
                     yield carrier
 
         # Already synced feeds have just written the same items locally.
         sources = {
+            "music": (music_items(client, uid), None),
             "videos": (self._video_items(client, uid), target.filters.recent_limit),
             "articles": (self._feed_items(client, uid, False), target.archive.articles_limit),
             "dynamics": (self._feed_items(client, uid, True), target.archive.dynamics_limit),
@@ -1220,7 +1244,8 @@ class BilibiliArchiver:
                 continue
             try:
                 for item in islice(items, None if full else limit):
-                    carrier = self._comment_carrier(root, kind, item)
+                    path = music_sidecars.get(str(item["id"])) if kind == "music" else None
+                    carrier = self._comment_carrier(root, kind, item, path)
                     if carrier and (carrier.rtype, carrier.oid) not in seen:
                         seen.add((carrier.rtype, carrier.oid))
                         yield carrier
@@ -1273,7 +1298,7 @@ class BilibiliArchiver:
             self._emit("comment_closed", target=target, key=carrier.archive_key, code=exc.code)
             return None
         kind = carrier.kind.removesuffix("s")
-        if kind not in {"video", "dynamic", "article"}:
+        if kind not in {"video", "dynamic", "article", "music"}:
             kind = {1: "video", 12: "article"}.get(carrier.rtype, "dynamic")
         bundle.update(carrier_kind=kind, carrier_title=carrier.title, source_url=carrier.source_url, up_uid=uid)
         preserve_md = not carrier.json_path.exists() and carrier.md_path.is_file()
@@ -1427,18 +1452,37 @@ class BilibiliArchiver:
         if target.platform != Platform.BILIBILI:
             return results
 
+        from .music import sync_music
+
+        def music(target, client, uid, **options):
+            return sync_music(self, target, client, uid, **options)
+
+        def attachments(target, client, uid, *, kind, **options):
+            from .attachments import sync_attachments
+
+            return sync_attachments(self, target, client, kind, **options)
+
         cfg = target.archive
+        if only is not None:
+            only = set(only)
+            if "comments" in only and cfg.comments.download_images:
+                only.add("comment_images")
+            if "dynamics" in only and cfg.card_images:
+                only.add("card_images")
         batch = {"full": full, "limit_override": limit_override}
         modules = {
             "profile": (cfg.profile, self.sync_profile, {}),
             "favorites": (cfg.favorites, self.sync_favorites, {"full": full}),
             "articles": (cfg.articles, self.sync_articles, batch),
             "dynamics": (cfg.dynamics, self.sync_dynamics, batch),
+            "music": (cfg.music, music, batch),
             "comments": (
                 cfg.comments.enabled and cfg.comments.strategy != "off",
                 self.sync_comments,
                 {**batch, "refresh": refresh_comments},
             ),
+            "comment_images": (cfg.comments.download_images, attachments, {**batch, "kind": "comment_images"}),
+            "card_images": (cfg.card_images, attachments, {**batch, "kind": "card_images"}),
         }
         selected = [
             (name, sync, options) for name, (enabled, sync, options) in modules.items()
@@ -1460,6 +1504,8 @@ class BilibiliArchiver:
                 for name, sync, options in selected:
                     if name == "comments" and not dry_run:
                         options["synced_feeds"] = {k for k, v in results.items() if not v.failed}
+                        if limit_override is not None:
+                            options["synced_feeds"].discard("music")
                     results[name] = sync(target, client, uid, dry_run=dry_run, **options)
             except _ModuleInterrupted as interrupted:
                 results[interrupted.module] = interrupted.stats
@@ -1476,13 +1522,26 @@ class BilibiliArchiver:
         target: ResolvedTarget,
         record: FailedRecord,
     ) -> tuple[str, str]:
-        """Retry one non-video failed record (`comment` / `article` / `dynamic`)."""
+        """Retry one non-video failed record."""
         uid = extract_bilibili_uid(target.source)
         if uid is None:
             return "failed", f"无法从 {target.source!r} 解析 B 站 UID"
 
         try:
             with self._client_factory(target) as client:
+                if record.item_type in {"music", "comment_images", "card_images"}:
+                    if record.item_type == "music":
+                        from .music import sync_music
+
+                        stats = sync_music(self, target, client, uid, record=record)
+                    else:
+                        from .attachments import sync_attachments
+
+                        stats = sync_attachments(self, target, client, record.item_type, record=record)
+                    if stats.failed:
+                        return "failed", "; ".join(stats.errors)
+                    return ("downloaded", "") if stats.saved else ("filtered", "已归档")
+
                 if record.item_type == "comment":
                     extra = record.extra or {}
                     oid = str(extra.get("oid") or "")
@@ -1560,6 +1619,8 @@ class BilibiliArchiver:
                     return "downloaded", ""
 
                 return "failed", f"不支持的失败重试类型: {record.item_type}"
+        except _ModuleInterrupted as exc:
+            raise exc.cause from exc
         except (BilibiliRiskControlError, BilibiliAuthError):
             raise
         except Exception as exc:

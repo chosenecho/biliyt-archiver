@@ -9,7 +9,8 @@ CLI
 ├── 配置与环境检查
 ├── 同步引擎
 │   ├── yt-dlp          → Bilibili 和 YouTube 视频
-│   └── Bilibili Web API → 主页、动态、专栏、收藏夹、评论
+│   ├── YouTube         → 精选评论、社区帖及配图
+│   └── Bilibili Web API → 主页、动态、专栏、收藏夹、评论、独立音乐及附件
 │                       ↓
 │                本地归档与同步状态
 │                       ↓ 仅从归档文件重建
@@ -31,7 +32,11 @@ src/biliyt/
 ├── options.py          下载参数与过滤规则
 ├── state.py            归档进度、失败记录与运行报告
 ├── db.py               搜索索引、全文检索与重建
+├── extra_index.py      从文件重建音乐、图片、YouTube 评论和社区帖的关系
+├── youtube/            评论及社区帖采集、频道核验与失败重试
 └── bilibili/
+    ├── music.py        AU 作品、探测与关联登记
+    ├── attachments.py  评论和卡片图片的来源、引用、对象与缺失证据
     ├── archiver.py     B 站扩展内容归档
     ├── client.py       Web API 客户端
     ├── wbi.py          WBI 请求签名
@@ -74,7 +79,13 @@ SQLite 结构版本 3 按 `target_id, rtype, oid, rpid` 约束评论唯一性。
 
 同步时增量更新索引，`biliyt db rebuild --reset` 可从本地归档离线重建索引。补缺扫描和离线重建都排除归档目录下配置的临时目录。视频和字幕按文件设置 SQLite 保存点，单个文件写入失败时仅回滚该文件，继续处理其余原件。
 
+同步按平台路由。B 站评论图片和卡片封面读取已保存的正文，来源 URL 摘要关联引用，内容摘要定位文件。YouTube 评论和社区使用独立于媒体下载的请求。失败队列按模块重试，认证或限流中断时保留后续任务。
+
+五类内容的同步批次结束后按目标刷新扩展索引，离线重建使用同一份解析逻辑。建库时幂等补齐扩展表和视频音轨列。重建时用连接内的临时表定位需要更新的 FTS 行，和业务写入一起回滚，目标完成后释放。仅附件与音乐按登记校验大小和摘要，重建不会读取整段视频验证媒体质量。字段、文件关系和异常状态见[数据规范](DATA_CONTRACT.md)。
+
 ## 4. 数据存储
+
+标准布局的离线入口 `db rebuild --downloads <目录> --state-dir <输出目录>` 直接从平台和目标目录识别归档，不加载配置或登录信息。跨平台目标 ID 重复会在打开索引之前报错。选择全新的输出目录可以从零重建。重建期间 SQLite 页缓存目标为 64 MiB，任务结束后恢复原设置。
 
 ```text
 config.yaml                       用户配置
@@ -84,7 +95,10 @@ downloads/<platform>/<target_id>/
 ├── profile/                      主页档案与合集
 ├── dynamics/                     动态、图片及评论
 ├── articles/                     专栏、插图及评论
-├── comments/                     独立评论 JSON 和 Markdown
+├── comments/                     B 站独立评论或 YouTube 精选评论及 status/
+├── audio/                        B 站 AU 作品和登记文件
+├── comment_images/、card_images/  B 站图片映射、对象和缺失证据
+├── community/                    YouTube 帖子和附件
 └── favorites/                    公开收藏夹清单
 state/
 ├── archives/                     增量归档记录

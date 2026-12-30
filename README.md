@@ -55,14 +55,14 @@ biliyt search "关键词" -k subtitle,article   # 4) 离线全文检索
 | `biliyt init` | 生成 `config.yaml` 与 `cookies/` 目录 | `-c/--config`, `-f/--force` |
 | `biliyt check` | 检查依赖、配置、代理与 Cookie 文件，可选联网解析 YouTube 音视频流 | `-c/--config`, `--youtube-video VIDEO_ID` |
 | `biliyt probe` | 探查投稿列表与 B 站扩展内容（不下载） | `-c/--config`, `-t/--target`, `-p/--platform`, `-n/--limit`, `--show` |
-| `biliyt sync` | 增量视频同步、B 站扩展归档或失败重试 | `-c/--config`, `-t/--target`, `-p/--platform`, `-n/--limit`, `--only`, `--full`, `--refresh-comments`, `--dry-run`, `--retry-failed` |
+| `biliyt sync` | 增量视频同步、两站扩展归档或失败重试 | `-c/--config`, `-t/--target`, `-p/--platform`, `-n/--limit`, `--only`, `--full`, `--refresh-comments`, `--dry-run`, `--retry-failed` |
 | `biliyt status` | 汇总各目标归档数、失败队列与最近运行摘要 | `-c/--config` |
-| `biliyt db stats` | 查看 `state/biliyt.db` 体积与各表行数 | `-c/--config` |
-| `biliyt db rebuild` | 从 `downloads/` 本地文件离线重建 SQLite 搜索索引 | `-c/--config`, `-t/--target`, `--reset` |
-| `biliyt search <query>` | 跨视频、字幕、动态、专栏与评论离线检索 | `-c/--config`, `-t/--target`, `-k/--kind`, `-n/--limit` |
+| `biliyt db stats` | 查看 `state/biliyt.db` 体积与各表行数 | `-c/--config`, `--state-dir` |
+| `biliyt db rebuild` | 从 `downloads/` 本地文件离线重建 SQLite 搜索索引 | `-c/--config`, `-t/--target`, `--reset`, `--downloads`, `--state-dir` |
+| `biliyt search <query>` | 跨视频、字幕、动态、专栏、独立音乐、社区帖与两站评论离线检索 | `-c/--config`, `-t/--target`, `-k/--kind`, `-n/--limit`, `--state-dir` |
 
-- `sync --only` 支持：`profile,videos,dynamics,articles,favorites,comments`。
-- `search --kind` 支持：`video,subtitle,dynamic,article,comment`。
+- `sync --only` 支持 `profile,videos,dynamics,articles,favorites,comments,music,comment_images,card_images,community`。
+- `search --kind` 支持 `video,subtitle,dynamic,article,comment,audio,youtube_comment,community`。
 - 退出码：`0` 成功；`1` 参数或配置错误；`2` 部分条目同步失败；`3` 存在其他正在运行的写入进程（`state/.sync.lock`）。
 
 ## 常用配置
@@ -80,6 +80,30 @@ biliyt search "关键词" -k subtitle,article   # 4) 离线全文检索
 | 保存合集和系列的完整视频顺序 | 同时打开 `platforms.bilibili.archive.profile` 和 `collection_members`，再用 `biliyt sync --only profile`。保留原有预览，另存成员清单，不额外下载成员视频 |
 
 默认归档目录为 `downloads/<platform>/<target_id>/`。迁移时一并备份 `state/`，重建搜索索引无法恢复同步进度和失败队列。详见[存储结构](ARCHITECTURE.md#4-数据存储)。下游导入、文件关联和字段定义见[归档数据规范](DATA_CONTRACT.md)。
+
+### 在同一目标内补齐资料
+
+下列模块默认关闭。可在 `platforms.<平台>.archive` 或目标的 `archive` 中启用，也可单次指定 `--only`。命令中的目标 ID 替换成自己的配置值。
+
+| 操作 | 示例与范围 |
+|---|---|
+| B 站独立音乐 | `biliyt sync -t bili_test --only music` 保存 AU 详情、音频及可用附件。采集音乐评论时把 `music` 加入 `comments.targets` 并选择 `comments`。 |
+| B 站评论图片、卡片封面 | `biliyt sync -t bili_test --only comment_images,card_images` 从已有评论和动态发现引用。日常同步可打开 `comments.download_images`、`card_images`。 |
+| YouTube 精选评论 | `biliyt sync -t yt_test --only comments` 默认从已有归档选视频。设置 `comments.scope: listing` 可从频道列表选择。热门只返回标题时保留状态和重试任务。 |
+| YouTube 社区 | `biliyt sync -t yt_test --only community` 保存帖子和可用配图，可用 `download_images: false` 关闭图片下载。 |
+| 限定重试范围 | `biliyt sync -t yt_test --retry-failed --only comments` 仅处理对应队列。 |
+
+### 只拿到 downloads 时重建
+
+标准布局为 `downloads/<平台>/<目标 ID>/`。将以下命令中的输出目录指定为下载树以外的新目录。全程离线，不需要原配置、Cookie、历史数据库或同步记录。
+
+```powershell
+biliyt db rebuild --downloads ./downloads --state-dir ./restored-index
+biliyt db stats --state-dir ./restored-index
+biliyt search 关键词 --kind youtube_comment --state-dir ./restored-index
+```
+
+跨平台目标 ID 必须唯一。原来使用自定义子目录或归档内临时目录时，请在配置中还原路径映射与平台来源，改用 `biliyt db rebuild -c config.yaml`。重建只恢复内容索引，续采进度与失败记录另存于 state。文件名、映射与可单独交付的资料见[数据规范第 13 节](DATA_CONTRACT.md#13-音乐图片与社区内容)。
 
 ### 只存字幕，之后再补视频
 

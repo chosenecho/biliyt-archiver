@@ -110,6 +110,8 @@ platforms:
       profile: false
       collection_members: false  # 开启 profile 时额外分页获取全部公开合集和系列的成员，保留原始预览
       videos: true
+      music: false             # 独立 AU 音乐，与 media.write_audio 视频音轨分别选择
+      card_images: false       # 动态及直接转发中的额外卡片封面
       dynamics: false
       articles: false
       favorites: false         # 仅存收藏夹视频清单（JSON + MD），不下载他人视频
@@ -120,7 +122,8 @@ platforms:
       api_sleep_max: 3.5
       comments:
         enabled: false
-        targets: ["videos", "dynamics", "articles"]
+        targets: ["videos", "dynamics", "articles"]  # 采集独立音乐评论时加 "music"
+        download_images: false  # 下载已选评论及回复的图片
         strategy: "up_and_top" # 置顶 + UP 主回复 + 热门前 N 条
         top_n: 50
         include_pinned: true
@@ -142,6 +145,19 @@ platforms:
       max_sleep_interval: 6.0
       sleep_requests: 1.0
       concurrent_fragments: 4
+
+    archive:
+      videos: true
+      community: false        # 频道社区帖
+      download_images: true   # 社区帖配图
+      comments:
+        enabled: false
+        scope: archived        # archived 仅本地已归档视频，listing 按频道列表和过滤规则
+        strategy: top
+        top_n: 50
+        include_pinned: true
+        max_replies_per_thread: 20
+        refresh_recent_days: 0
 
 # 目标用户列表（以下为示例，默认 enabled: false，填入你的目标并改为 true 即可）
 targets:

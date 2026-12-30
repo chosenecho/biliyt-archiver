@@ -71,6 +71,23 @@ def test_file_only_round_trip(sample, tmp_path):
         generate(sample)
 
 
+def test_downloads_only_joins(sample, tmp_path):
+    with ArchiveDB(tmp_path / "fresh.db") as db:
+        errors = []
+        for target in targets(sample, tmp_path):
+            rebuild_target_from_disk(db, target, errors=errors)
+        assert not errors
+        for join in (
+            "audio JOIN dynamics USING(target_id,dynamic_id)",
+            "card_images JOIN dynamics USING(target_id,dynamic_id) JOIN image_sources USING(target_id,scope,url_sha256)",
+            "comment_images JOIN comments USING(target_id,rtype,oid,rpid) "
+            "JOIN image_sources USING(target_id,scope,url_sha256)",
+            "youtube_comment_status JOIN videos USING(target_id,video_id)",
+            "youtube_comments c JOIN youtube_comments p USING(target_id,video_id) WHERE c.parent=p.comment_id",
+        ):
+            assert db._conn.execute("SELECT count(*) FROM " + join).fetchone()[0] == 1
+
+
 def test_legacy_metadata_retry_restores_matching_part_without_writing(sample, tmp_path):
     bili, _ = targets(sample, tmp_path)
     vid = "BV17x411w7KC_p1"

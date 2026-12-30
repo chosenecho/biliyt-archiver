@@ -25,7 +25,9 @@ from .bilibili.render import (
     supplemental_paragraphs,
 )
 from .config import ResolvedTarget
-from .outputs import is_temporary
+from .extra_index import TABLES as EXTRA_TABLES
+from .extra_index import ensure_tables, rebuild_extras
+from .outputs import AUDIO, is_temporary
 from .platform import Platform, extract_bilibili_uid, is_playlist
 
 SCHEMA_VERSION = 3
@@ -103,6 +105,7 @@ _DDL_STATEMENTS: tuple[str, ...] = (
         raw_json TEXT,
         archived_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
+        audio_relpath TEXT,
         UNIQUE(target_id, video_id)
     )
     """,
@@ -422,6 +425,7 @@ class ArchiveDB:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self.db_path))
         self._conn.row_factory = sqlite3.Row
+        self._rebuilding = False
         try:
             self._configure()
             self._ensure_schema()
@@ -484,6 +488,11 @@ class ArchiveDB:
                     (3, _utc_now_iso(), "One comment per platform thread and reply ID within each target"),
                 )
 
+            columns = {row[1] for row in self._conn.execute("PRAGMA table_info(videos)")}
+            if columns and "audio_relpath" not in columns:
+                self._conn.execute("ALTER TABLE videos ADD COLUMN audio_relpath TEXT")
+            ensure_tables(self._conn)
+
     def _migrate_comments(self) -> None:
         # Keep the most recent snapshot per identity, preferring a direct carrier on ties.
         # All DDL and FTS changes share the schema transaction.
@@ -542,6 +551,7 @@ class ArchiveDB:
     def reset(self) -> None:
         """Drop all data tables and recreate schema from scratch."""
         tables = (
+            *EXTRA_TABLES,
             "search_fts",
             "profile_snapshots",
             "profiles",
@@ -577,6 +587,22 @@ class ArchiveDB:
         # Display IDs can coincide across thread types and must not drive comment deletion.
         if comment_id is not None:
             self._conn.execute("DELETE FROM search_fts WHERE rowid=?", (-comment_id,))
+        elif self._rebuilding:
+            # FTS5 has no index on item_id or local_path. Avoid rereading every
+            # earlier transcript on every upsert. Savepoints cover both tables.
+            if kind == "subtitle" and local_path:
+                keys = self._conn.execute(
+                    "SELECT rid FROM rebuild_hits WHERE kind=? AND path=? "
+                    "UNION SELECT rid FROM rebuild_hits WHERE kind=? AND item=? AND path IS NULL",
+                    (kind, local_path, kind, item_id),
+                ).fetchall()
+            else:
+                keys = self._conn.execute(
+                    "SELECT rid FROM rebuild_hits WHERE kind=? AND item=?", (kind, item_id)
+                ).fetchall()
+            if keys:
+                self._conn.executemany("DELETE FROM search_fts WHERE rowid=?", keys)
+                self._conn.executemany("DELETE FROM rebuild_hits WHERE rid=?", keys)
         elif kind == "subtitle" and local_path:
             # Several languages may share a video ID. Replace only this file
             # and any legacy, pathless entry for the same video.
@@ -592,7 +618,7 @@ class ArchiveDB:
             )
         if not (title.strip() or body.strip()):
             return
-        self._conn.execute(
+        inserted = self._conn.execute(
             """
             INSERT INTO search_fts(
                 rowid, target_id, kind, item_id, display_title, title, body, published_at, source_url, local_path
@@ -613,6 +639,10 @@ class ArchiveDB:
                 local_path,
             ),
         )
+        if self._rebuilding and comment_id is None:
+            self._conn.execute(
+                "INSERT INTO rebuild_hits VALUES (?,?,?,?)", (inserted.lastrowid, kind, item_id, local_path)
+            )
 
     # ------------------------------------------------------------------
     # Upserts
@@ -710,6 +740,7 @@ class ArchiveDB:
         info: dict[str, Any],
         subtitle_text: str = "",
         video_relpath: str | None = None,
+        audio_relpath: str | None = None,
         info_json_relpath: str | None = None,
         subtitle_relpath: str | None = None,
         thumbnail_relpath: str | None = None,
@@ -737,8 +768,8 @@ class ArchiveDB:
                     target_id, platform, video_id, aid, title, description, uploader,
                     upload_date, duration, view_count, like_count, comment_count,
                     webpage_url, subtitle_text, video_relpath, info_json_relpath,
-                    subtitle_relpath, thumbnail_relpath, raw_json, archived_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    subtitle_relpath, thumbnail_relpath, raw_json, archived_at, updated_at, audio_relpath
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(target_id, video_id) DO UPDATE SET
                     aid=COALESCE(excluded.aid, videos.aid),
                     title=excluded.title,
@@ -752,6 +783,7 @@ class ArchiveDB:
                     webpage_url=excluded.webpage_url,
                     subtitle_text=CASE WHEN length(excluded.subtitle_text) > 0 THEN excluded.subtitle_text ELSE videos.subtitle_text END,
                     video_relpath=COALESCE(excluded.video_relpath, videos.video_relpath),
+                    audio_relpath=COALESCE(excluded.audio_relpath, videos.audio_relpath),
                     info_json_relpath=COALESCE(excluded.info_json_relpath, videos.info_json_relpath),
                     subtitle_relpath=COALESCE(excluded.subtitle_relpath, videos.subtitle_relpath),
                     thumbnail_relpath=COALESCE(excluded.thumbnail_relpath, videos.thumbnail_relpath),
@@ -780,6 +812,7 @@ class ArchiveDB:
                     json.dumps(info, ensure_ascii=False),
                     now,
                     now,
+                    audio_relpath,
                 ),
             )
             self._upsert_fts(
@@ -1284,6 +1317,7 @@ class ArchiveDB:
     def stats(self) -> dict[str, Any]:
         counts: dict[str, int] = {}
         for tbl in (
+            *EXTRA_TABLES,
             "profiles",
             "profile_snapshots",
             "videos",
@@ -1388,7 +1422,7 @@ def _find_subtitles(base_dir: Path, stem: str, cache: dict[Path, list[Path]] | N
 def _find_sibling_by_ext(base_dir: Path, stem: str, exts: tuple[str, ...]) -> Path | None:
     for ext in exts:
         cand = base_dir / f"{stem}{ext}"
-        if cand.exists():
+        if cand.is_file() and cand.stat().st_size:
             return cand
     return None
 
@@ -1428,11 +1462,13 @@ def index_video_info_file(
     subtitles = _find_subtitles(info_file.parent, stem, subtitle_cache)
     siblings = {
         "media": _find_sibling_by_ext(info_file.parent, stem, (".mp4", ".mkv", ".webm")),
+        "audio": _find_sibling_by_ext(info_file.parent, stem, (".m4a", *sorted(AUDIO - {".m4a"}))),
         "subtitle": subtitles[0] if subtitles else None,
         "thumbnail": _find_sibling_by_ext(info_file.parent, stem, (".jpg", ".png", ".webp")),
     }
     aliases = {
         "media": ("video", "media", "video_path", "media_path", "video_relpath"),
+        "audio": ("audio", "audio_path", "audio_relpath"),
         "subtitle": ("subtitle", "subtitle_path", "subtitle_relpath"),
         "thumbnail": ("thumbnail", "thumbnail_path", "thumbnail_relpath"),
     }
@@ -1464,6 +1500,7 @@ def index_video_info_file(
         info=info,
         subtitle_text=subtitle_text,
         video_relpath=_rel_posix(resolved["media"], target.download_dir),
+        audio_relpath=_rel_posix(resolved["audio"], target.download_dir),
         info_json_relpath=_rel_posix(info_file, target.download_dir),
         subtitle_relpath=_rel_posix(subtitle_path, target.download_dir),
         thumbnail_relpath=_rel_posix(resolved["thumbnail"], target.download_dir),
@@ -1500,7 +1537,7 @@ def _rebuild_file(db: ArchiveDB, path: Path, errors: list[str] | None) -> Iterat
 
 
 def _snapshot_rank(kind: str, fetched: str) -> tuple[bool, str, bool]:
-    return bool(kind), fetched, kind in {"video", "article"}
+    return bool(kind), fetched, kind in {"video", "article", "music"}
 
 
 def _index_comment_bundle(
@@ -1524,7 +1561,7 @@ def _index_comment_bundle(
     if not oid:
         return 0
     if not carrier_kind and bundle.get("type"):
-        carrier_kind = {1: "video", 12: "article", 11: "dynamic", 17: "dynamic"}.get(rtype, "")
+        carrier_kind = {1: "video", 12: "article", 11: "dynamic", 14: "music", 17: "dynamic"}.get(rtype, "")
     return db.upsert_comments(
         target_id=target.id,
         carrier_kind=str(bundle.get("carrier_kind") or carrier_kind),
@@ -1539,13 +1576,44 @@ def _index_comment_bundle(
     )
 
 
+def index_extras(
+    db: ArchiveDB, target: ResolvedTarget, *, errors: list[str] | None = None
+) -> dict[str, int]:
+    """Replace only this target's supplementary indexes from its download directory."""
+    return rebuild_extras(db._conn, target, errors)
+
+
 def rebuild_target_from_disk(
     db: ArchiveDB, target: ResolvedTarget, *, errors: list[str] | None = None
 ) -> dict[str, int]:
     """Rebuild SQLite archive rows for one target purely from files in `download_dir`."""
+    conn = db._conn
+    original_cache = conn.execute("PRAGMA cache_size").fetchone()[0]
+    conn.execute("CREATE TEMP TABLE rebuild_hits(rid INTEGER PRIMARY KEY, kind TEXT, item TEXT, path TEXT)")
+    try:
+        # Keep active index pages in memory during large comment imports.
+        conn.execute("PRAGMA cache_size=-65536")
+        with conn:
+            conn.execute(
+                "INSERT INTO rebuild_hits SELECT rowid,kind,item_id,local_path FROM search_fts "
+                "WHERE rowid>0 AND target_id=?", (target.id,),
+            )
+            conn.execute("CREATE INDEX rebuild_item ON rebuild_hits(kind,item)")
+            conn.execute("CREATE INDEX rebuild_path ON rebuild_hits(kind,path)")
+        db._rebuilding = True
+        return _rebuild_files(db, target, errors)
+    finally:
+        db._rebuilding = False
+        conn.execute(f"PRAGMA cache_size={int(original_cache)}")
+        conn.execute("DROP TABLE temp.rebuild_hits")
+
+
+def _rebuild_files(db: ArchiveDB, target: ResolvedTarget, errors: list[str] | None) -> dict[str, int]:
     counts = {"subtitles": 0, "profiles": 0, "videos": 0, "dynamics": 0, "articles": 0, "favorites": 0, "comments": 0}
     root = target.download_dir
+    bili = target.platform == Platform.BILIBILI
     if not root.is_dir():
+        counts.update(dict.fromkeys(EXTRA_TABLES, 0))
         return counts
 
     up_uid = extract_bilibili_uid(target.source)
@@ -1633,7 +1701,7 @@ def rebuild_target_from_disk(
             if indexed:
                 counts["videos"] += 1
             comments_file = info_file.with_name(info_file.name.removesuffix(".info.json") + ".comments.json")
-            if not comments_file.is_file():
+            if not bili or not comments_file.is_file():
                 continue
             # A malformed comment bundle must not roll back the videos preceding it.
             db._conn.commit()
@@ -1678,7 +1746,7 @@ def rebuild_target_from_disk(
                 )
                 counts["dynamics"] += 1
                 comments_file = dyn_file.with_name("comments.json")
-                if comments_file.is_file():
+                if bili and comments_file.is_file():
                     basic = item.get("basic") or {}
                     default_oid = str(basic.get("comment_id_str") or dyn_id)
                     default_rtype = int(basic.get("comment_type") or 17)
@@ -1718,7 +1786,7 @@ def rebuild_target_from_disk(
                 )
                 counts["articles"] += 1
                 comments_file = art_file.with_name("comments.json")
-                if comments_file.is_file():
+                if bili and comments_file.is_file():
                     source_file = comments_file
                     attempted_comments.add(comments_file)
                     counts["comments"] += _index_comment_bundle(
@@ -1743,9 +1811,9 @@ def rebuild_target_from_disk(
                 with _rebuild_file(db, path, errors):
                     subtitle_results[path] = index_subtitle_file(db, target, path, errors=errors, info={})
             continue
-        if path.suffix.lower() != ".json" or path in attempted_comments:
+        if not bili or path.suffix.lower() != ".json" or path in attempted_comments:
             continue
-        if path.parent == root / "comments":
+        if path.parent == root / "comments" and not path.name.endswith((".info.json", ".comments.json")):
             kind = ""
         elif path.name.endswith(".comments.json"):
             kind = "video"
@@ -1779,4 +1847,5 @@ def rebuild_target_from_disk(
             except Exception as exc:
                 _record_err(fav_file, exc)
 
+    counts.update(index_extras(db, target, errors=errors))
     return counts
