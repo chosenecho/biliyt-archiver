@@ -61,6 +61,27 @@ def test_archive_contract(sample):
         assert path.with_suffix(".md").is_file()
 
 
+def test_relationships_are_in_original_files(sample):
+    bili = sample / "bilibili/bili_test"
+    yt = sample / "youtube/yt_test"
+    song, = json.loads((bili / "audio/registry.json").read_bytes())["items"]
+    dynamic = json.loads(next(bili.glob("dynamics/*/dynamic.json")).read_bytes())
+    assert song["dynamic"] == dynamic["id_str"]
+    assert song["comment_key"] == "14:42"
+    thread = json.loads((bili / "comments/1-170002.json").read_bytes())
+    for folder in ("comment_images", "card_images"):
+        root = bili / folder
+        refs, = json.loads((root / "links.json").read_bytes()).values()
+        if folder == "comment_images":
+            assert refs[0]["rpid"] == str(thread["pinned"][0]["rpid"])
+        else:
+            assert refs[0][0] == dynamic["id_str"]
+        assert (root / json.loads((root / "images.jsonl").read_bytes())["path"]).is_file()
+    post = json.loads((yt / "comments/DemoVideo01.json").read_bytes())
+    assert post["comments"][1]["parent"] == post["comments"][0]["id"]
+    assert json.loads((yt / "comments/status/DemoVideo01.json").read_bytes())["id"] == post["id"]
+
+
 def test_file_only_round_trip(sample, tmp_path):
     restored = copytree(sample, tmp_path / "restored")
     assert {p.name for p in sample.iterdir()} == {"bilibili", "youtube"}
@@ -69,23 +90,6 @@ def test_file_only_round_trip(sample, tmp_path):
     assert verify(sample, restored) == count
     with pytest.raises(FileExistsError):
         generate(sample)
-
-
-def test_downloads_only_joins(sample, tmp_path):
-    with ArchiveDB(tmp_path / "fresh.db") as db:
-        errors = []
-        for target in targets(sample, tmp_path):
-            rebuild_target_from_disk(db, target, errors=errors)
-        assert not errors
-        for join in (
-            "audio JOIN dynamics USING(target_id,dynamic_id)",
-            "card_images JOIN dynamics USING(target_id,dynamic_id) JOIN image_sources USING(target_id,scope,url_sha256)",
-            "comment_images JOIN comments USING(target_id,rtype,oid,rpid) "
-            "JOIN image_sources USING(target_id,scope,url_sha256)",
-            "youtube_comment_status JOIN videos USING(target_id,video_id)",
-            "youtube_comments c JOIN youtube_comments p USING(target_id,video_id) WHERE c.parent=p.comment_id",
-        ):
-            assert db._conn.execute("SELECT count(*) FROM " + join).fetchone()[0] == 1
 
 
 def test_legacy_metadata_retry_restores_matching_part_without_writing(sample, tmp_path):

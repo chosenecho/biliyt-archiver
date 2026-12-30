@@ -9,6 +9,7 @@ from yt_dlp import YoutubeDL
 from yt_dlp.extractor.youtube import YoutubeTabIE
 
 from biliyt.config import AppConfig, TargetConfig, resolve_target
+from biliyt.db import ArchiveDB
 from biliyt.downloader import SyncEngine
 from biliyt.state import StateStore
 from biliyt.youtube import retry_youtube, sync_youtube
@@ -127,6 +128,8 @@ def test_paging_and_repair(setup):
     assert not root.exists() and not engine.state.load_failed()
     case["calls"].clear()
     assert sync_youtube(engine, target, limit_override=1, full=True)["community"].saved == 1
+    with ArchiveDB(target.state_dir / "biliyt.db") as db:
+        assert db.search("甲乙", kinds={"community"})
     assert case["calls"] == ["first"]
     doc = read(root)
     assert doc["text"] == "甲乙" and doc["runs"] == [

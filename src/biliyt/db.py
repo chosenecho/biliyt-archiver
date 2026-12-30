@@ -25,8 +25,6 @@ from .bilibili.render import (
     supplemental_paragraphs,
 )
 from .config import ResolvedTarget
-from .extra_index import TABLES as EXTRA_TABLES
-from .extra_index import ensure_tables, rebuild_extras
 from .outputs import AUDIO, is_temporary
 from .platform import Platform, extract_bilibili_uid, is_playlist
 
@@ -425,7 +423,6 @@ class ArchiveDB:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self.db_path))
         self._conn.row_factory = sqlite3.Row
-        self._rebuilding = False
         try:
             self._configure()
             self._ensure_schema()
@@ -491,7 +488,6 @@ class ArchiveDB:
             columns = {row[1] for row in self._conn.execute("PRAGMA table_info(videos)")}
             if columns and "audio_relpath" not in columns:
                 self._conn.execute("ALTER TABLE videos ADD COLUMN audio_relpath TEXT")
-            ensure_tables(self._conn)
 
     def _migrate_comments(self) -> None:
         # Keep the most recent snapshot per identity, preferring a direct carrier on ties.
@@ -551,7 +547,6 @@ class ArchiveDB:
     def reset(self) -> None:
         """Drop all data tables and recreate schema from scratch."""
         tables = (
-            *EXTRA_TABLES,
             "search_fts",
             "profile_snapshots",
             "profiles",
@@ -568,6 +563,48 @@ class ArchiveDB:
             for tbl in tables:
                 self._conn.execute(f"DROP TABLE IF EXISTS {tbl}")
         self._ensure_schema()
+
+    def index_text_file(self, target: ResolvedTarget, path: Path, kind: str) -> None:
+        """Replace only the search hits from one saved JSON file."""
+        rel = path.relative_to(target.download_dir).as_posix()
+        if not path.resolve().is_relative_to(target.download_dir.resolve()):
+            raise ValueError("归档路径超出目标目录")
+        doc = json.loads(path.read_bytes())
+        key = path.parent.name if kind == "community" else path.stem
+        if kind == "audio":
+            if key != f"au{doc['id']}" or key != path.parent.name:
+                raise ValueError("音乐 ID 与路径不符")
+            body = doc.get("intro") or ""
+            lyrics = path.with_name("lyrics.lrc")
+            if lyrics.is_file() and not lyrics.is_symlink() and not is_temporary(target, lyrics):
+                body += "\n" + lyrics.read_text(encoding="utf-8-sig", errors="replace")
+            rows = [(key, doc.get("title") or key, body, f"https://www.bilibili.com/audio/{key}")]
+        elif key != doc["id"]:
+            raise ValueError("YouTube ID 与路径不符")
+        elif kind == "community":
+            body = doc.get("text") or "".join(r.get("text") or "" for r in doc.get("runs", []))
+            rows = [(key, doc.get("author") or key, body, doc.get("url") or f"https://www.youtube.com/post/{key}")]
+        elif kind == "youtube_comment":
+            title = doc.get("title") or key
+            rows = [
+                (f"{key}:{c['id']}", title, c.get("text") or "",
+                 f"https://www.youtube.com/watch?v={key}&lc={c['id']}")
+                for c in doc["comments"]
+            ]
+        else:
+            raise ValueError(kind)
+
+        # A refreshed selection may omit earlier replies. Replace the snapshot atomically.
+        with self._conn:
+            self._conn.execute(
+                "DELETE FROM search_fts WHERE target_id=? AND kind=? AND local_path=?", (target.id, kind, rel)
+            )
+            self._conn.executemany(
+                "INSERT INTO search_fts(rowid,target_id,kind,item_id,display_title,title,body,published_at,"
+                "source_url,local_path) VALUES ((SELECT coalesce(max(rowid),0)+1 FROM search_fts WHERE rowid>0),"
+                "?,?,?,?,?,?,'',?,?)",
+                ((target.id, kind, item, title, title, text, url, rel) for item, title, text, url in rows),
+            )
 
     def _upsert_fts(
         self,
@@ -587,22 +624,6 @@ class ArchiveDB:
         # Display IDs can coincide across thread types and must not drive comment deletion.
         if comment_id is not None:
             self._conn.execute("DELETE FROM search_fts WHERE rowid=?", (-comment_id,))
-        elif self._rebuilding:
-            # FTS5 has no index on item_id or local_path. Avoid rereading every
-            # earlier transcript on every upsert. Savepoints cover both tables.
-            if kind == "subtitle" and local_path:
-                keys = self._conn.execute(
-                    "SELECT rid FROM rebuild_hits WHERE kind=? AND path=? "
-                    "UNION SELECT rid FROM rebuild_hits WHERE kind=? AND item=? AND path IS NULL",
-                    (kind, local_path, kind, item_id),
-                ).fetchall()
-            else:
-                keys = self._conn.execute(
-                    "SELECT rid FROM rebuild_hits WHERE kind=? AND item=?", (kind, item_id)
-                ).fetchall()
-            if keys:
-                self._conn.executemany("DELETE FROM search_fts WHERE rowid=?", keys)
-                self._conn.executemany("DELETE FROM rebuild_hits WHERE rid=?", keys)
         elif kind == "subtitle" and local_path:
             # Several languages may share a video ID. Replace only this file
             # and any legacy, pathless entry for the same video.
@@ -618,7 +639,7 @@ class ArchiveDB:
             )
         if not (title.strip() or body.strip()):
             return
-        inserted = self._conn.execute(
+        self._conn.execute(
             """
             INSERT INTO search_fts(
                 rowid, target_id, kind, item_id, display_title, title, body, published_at, source_url, local_path
@@ -639,10 +660,6 @@ class ArchiveDB:
                 local_path,
             ),
         )
-        if self._rebuilding and comment_id is None:
-            self._conn.execute(
-                "INSERT INTO rebuild_hits VALUES (?,?,?,?)", (inserted.lastrowid, kind, item_id, local_path)
-            )
 
     # ------------------------------------------------------------------
     # Upserts
@@ -1317,7 +1334,6 @@ class ArchiveDB:
     def stats(self) -> dict[str, Any]:
         counts: dict[str, int] = {}
         for tbl in (
-            *EXTRA_TABLES,
             "profiles",
             "profile_snapshots",
             "videos",
@@ -1576,44 +1592,14 @@ def _index_comment_bundle(
     )
 
 
-def index_extras(
-    db: ArchiveDB, target: ResolvedTarget, *, errors: list[str] | None = None
-) -> dict[str, int]:
-    """Replace only this target's supplementary indexes from its download directory."""
-    return rebuild_extras(db._conn, target, errors)
-
-
 def rebuild_target_from_disk(
     db: ArchiveDB, target: ResolvedTarget, *, errors: list[str] | None = None
 ) -> dict[str, int]:
     """Rebuild SQLite archive rows for one target purely from files in `download_dir`."""
-    conn = db._conn
-    original_cache = conn.execute("PRAGMA cache_size").fetchone()[0]
-    conn.execute("CREATE TEMP TABLE rebuild_hits(rid INTEGER PRIMARY KEY, kind TEXT, item TEXT, path TEXT)")
-    try:
-        # Keep active index pages in memory during large comment imports.
-        conn.execute("PRAGMA cache_size=-65536")
-        with conn:
-            conn.execute(
-                "INSERT INTO rebuild_hits SELECT rowid,kind,item_id,local_path FROM search_fts "
-                "WHERE rowid>0 AND target_id=?", (target.id,),
-            )
-            conn.execute("CREATE INDEX rebuild_item ON rebuild_hits(kind,item)")
-            conn.execute("CREATE INDEX rebuild_path ON rebuild_hits(kind,path)")
-        db._rebuilding = True
-        return _rebuild_files(db, target, errors)
-    finally:
-        db._rebuilding = False
-        conn.execute(f"PRAGMA cache_size={int(original_cache)}")
-        conn.execute("DROP TABLE temp.rebuild_hits")
-
-
-def _rebuild_files(db: ArchiveDB, target: ResolvedTarget, errors: list[str] | None) -> dict[str, int]:
     counts = {"subtitles": 0, "profiles": 0, "videos": 0, "dynamics": 0, "articles": 0, "favorites": 0, "comments": 0}
     root = target.download_dir
     bili = target.platform == Platform.BILIBILI
     if not root.is_dir():
-        counts.update(dict.fromkeys(EXTRA_TABLES, 0))
         return counts
 
     up_uid = extract_bilibili_uid(target.source)
@@ -1811,7 +1797,23 @@ def _rebuild_files(db: ArchiveDB, target: ResolvedTarget, errors: list[str] | No
                 with _rebuild_file(db, path, errors):
                     subtitle_results[path] = index_subtitle_file(db, target, path, errors=errors, info={})
             continue
-        if not bili or path.suffix.lower() != ".json" or path in attempted_comments:
+        if path.suffix.lower() != ".json" or path in attempted_comments:
+            continue
+        if bili and path.parent.parent == root / "audio" and re.fullmatch(r"au[1-9][0-9]*", path.stem):
+            text_kind = "audio"
+        elif not bili and path.parent.parent == root / "community" and path.name == "post.json":
+            text_kind = "community"
+        elif not bili and path.parent == root / "comments" and not path.name.endswith((".info.json", ".comments.json")):
+            text_kind = "youtube_comment"
+        else:
+            text_kind = None
+        if text_kind:
+            try:
+                db.index_text_file(target, path, text_kind)
+            except Exception as exc:
+                _record_err(path, exc)
+            continue
+        if not bili:
             continue
         if path.parent == root / "comments" and not path.name.endswith((".info.json", ".comments.json")):
             kind = ""
@@ -1847,5 +1849,4 @@ def _rebuild_files(db: ArchiveDB, target: ResolvedTarget, errors: list[str] | No
             except Exception as exc:
                 _record_err(fav_file, exc)
 
-    counts.update(index_extras(db, target, errors=errors))
     return counts

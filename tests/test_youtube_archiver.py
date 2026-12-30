@@ -8,6 +8,7 @@ from yt_dlp import YoutubeDL
 from yt_dlp.extractor.youtube import YoutubeIE
 
 from biliyt.config import AppConfig, TargetConfig, resolve_target
+from biliyt.db import ArchiveDB
 from biliyt.downloader import SyncEngine
 from biliyt.state import StateStore
 from biliyt.youtube import retry_youtube, sync_youtube
@@ -312,3 +313,35 @@ def test_pinned_exclusion_and_reply_request_cap(setup):
     doc = read(root / f"{VID}.json")
     assert doc["pinned"] == [] and doc["top"] == ["a"] and doc["not_selected"] == 2
     assert read(root / "status" / f"{VID}.json")["capped"] == 1
+
+
+def test_sync_and_retry_only_index_written_comment_file(setup, monkeypatch):
+    engine, target, case, root = setup
+    calls = []
+    index = ArchiveDB.index_text_file
+
+    def record(db, t, path, kind):
+        calls.append((path, kind))
+        return index(db, t, path, kind)
+
+    monkeypatch.setattr(ArchiveDB, "index_text_file", record)
+    other = target.download_dir / "community/other/post.json"
+    other.parent.mkdir(parents=True)
+    other.write_text(json.dumps(dict(id="other", text="历史帖子")))
+    with ArchiveDB(target.state_dir / "biliyt.db") as db:
+        index(db, target, other, "community")
+    other.write_text(json.dumps(dict(id="other", text="未经同步")))
+    case.update(rows=[entry("初始评论"), entry("历史回复", "初始评论")])
+    engine.sync_target(target, only={"comments"})
+    engine.sync_target(target, only={"comments"})
+    assert calls == [(root / f"{VID}.json", "youtube_comment")]
+    case.update(rows=[entry("新评论")], warning="Incomplete data")
+    engine.sync_target(target, only={"comments"}, refresh_comments=True)
+    with ArchiveDB(target.state_dir / "biliyt.db") as db:
+        assert db.search("历史回复") and not db.search("新评论")
+    case.update(warning="")
+    engine.retry_failed({target.id: target}, only={"comments"})
+    assert calls == [(root / f"{VID}.json", "youtube_comment")] * 2
+    with ArchiveDB(target.state_dir / "biliyt.db") as db:
+        assert db.search("新评论") and not db.search("历史回复")
+        assert db.search("历史帖子") and not db.search("未经同步")

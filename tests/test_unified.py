@@ -1,9 +1,8 @@
-"""Integration checks across CLI, dispatch, transport, and a fresh downloads-only rebuild."""
+"""Integration checks across CLI, dispatch, transport, and local search."""
 from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
-from contract import generate
 from typer.testing import CliRunner
 
 from biliyt import youtube
@@ -29,40 +28,6 @@ def test_inheritance_and_platform_defaults(tmp_path):
     assert not yt.community and not b.any_extended_enabled() and b.comments.strategy == "up_and_top"
     b.comments.download_images = True
     assert b.any_extended_enabled()
-
-
-def test_no_config_handoff(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    generate(tmp_path / "downloads")
-    runner = CliRunner()
-    out = ["--state-dir", "fresh"]
-    result = runner.invoke(app, ["db", "rebuild", "--downloads", "downloads", *out])
-    assert result.exit_code == 0, (result.output, result.exception)
-    assert not (tmp_path / "config.yaml").exists() and not (tmp_path / "state").exists()
-    assert runner.invoke(app, ["db", "stats", *out]).exit_code == 0
-    for kind, term in (("community", "社区检索样本"), ("audio", "音乐检索样本"),
-                       ("youtube_comment", "热门评论样本")):
-        hit = runner.invoke(app, ["search", term, "-k", kind, *out])
-        assert hit.exit_code == 0 and term in hit.output, (hit.output, hit.exception)
-    with ArchiveDB(tmp_path / "fresh/biliyt.db") as db:
-        assert db.stats()["counts"]["comment_images"] == db.stats()["counts"]["card_images"] == 1
-    (tmp_path / "downloads/youtube/yt_test/comments/DemoVideo01.json").write_bytes(b"{")
-    assert runner.invoke(app, ["db", "rebuild", "--downloads", "downloads", *out]).exit_code == 2
-
-
-@pytest.mark.parametrize("issue", ["duplicate", "nested", "empty", "unknown"])
-def test_discovery_rejects_ambiguous_inputs(tmp_path, issue):
-    tree = tmp_path / "downloads"
-    tree.mkdir()
-    if issue != "empty":
-        (tree / "youtube/demo").mkdir(parents=True)
-    if issue == "duplicate":
-        (tree / "bilibili/demo").mkdir(parents=True)
-    out = tree / "index" if issue == "nested" else tmp_path / "state"
-    args = ["db", "rebuild", "--downloads", str(tree), "--state-dir", str(out)]
-    if issue == "unknown":
-        args.extend(["-t", "missing"])
-    assert CliRunner().invoke(app, args).exit_code == 1 and not out.exists()
 
 
 @pytest.mark.parametrize(("source", "key"), [("@yt", "music"), ("42", "community"), ("@yt", "card_images")])

@@ -312,6 +312,7 @@ def one(run, key, expected, info, refresh):
     status, doc = fetch(run, key, expected)
     if doc and not (status["partial"] and old):
         _write_json_atomic(path, doc)
+        run.index_text(path)
         _write_text_atomic(md, markdown(doc))
     _write_json_atomic(check, status)
     if status["partial"]:

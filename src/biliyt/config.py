@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import json
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TypeVar
@@ -442,54 +440,6 @@ def resolve_target(config: AppConfig, target: TargetConfig, base_dir: Path) -> R
         archive=archive,
         temp_dir=temp_dir,
     )
-
-
-def offline_targets(root: Path, state: Path, selected: list[str] | None = None) -> list[ResolvedTarget]:
-    """Discover only standard platform/target directories, without loading any runtime config."""
-    root = root.expanduser().resolve(strict=True)
-    state = state.expanduser().resolve()
-    if state.is_relative_to(root) or (state / "biliyt.db").resolve().is_relative_to(root):
-        raise ValueError("索引目录必须位于 downloads 之外")
-    found: dict[str, ResolvedTarget] = {}
-    for platform in Platform:
-        base = root / platform.value
-        if not base.is_dir():
-            continue
-        if base.resolve() != base:
-            raise ValueError(f"平台目录不能是链接: {base.name}")
-        for folder in sorted(base.iterdir()):
-            key = folder.name
-            if not folder.is_dir() or (selected and key not in selected):
-                continue
-            if folder.resolve() != folder or not re.fullmatch(r"[A-Za-z0-9._-]+", key):
-                raise ValueError(f"非标准目标目录: {key}")
-            if key in found:
-                raise ValueError(f"跨平台目标 ID 重复: {key}")
-            # Only the Bilibili UID is needed for legacy comments lacking up_uid.
-            # The folder name need not have any relation to the creator's identity.
-            source = ""
-            profile = folder / "profile/profile.json"
-            if platform == Platform.BILIBILI and profile.is_file():
-                if not profile.resolve().is_relative_to(folder):
-                    raise ValueError(f"目标主页路径越界: {key}")
-                try:
-                    data = json.loads(profile.read_bytes())
-                    if isinstance(data, dict) and str(data.get("uid", "")).isdigit():
-                        source = str(data["uid"])
-                except (OSError, ValueError):
-                    pass  # the rebuild reports the file error and keeps processing other data
-            found[key] = ResolvedTarget(
-                id=key, name=key, platform=platform, source=source, url="", enabled=False,
-                download_dir=folder, state_dir=state, filename_template=PathsConfig().filename_template,
-                media=MediaConfig(), filters=FilterConfig(), auth=AuthConfig(), rate_limit=RateLimitConfig(),
-                proxy=None, impersonate=None, js_runtime=None, extractor_args={},
-            )
-    missing = set(selected or []) - found.keys()
-    if missing:
-        raise ValueError(f"目标目录不存在: {', '.join(sorted(missing))}")
-    if not found:
-        raise ValueError("未找到标准的 <平台>/<目标 ID> 目录，自定义布局请使用配置文件")
-    return list(found.values())
 
 
 def load_config(config_path: Path) -> tuple[AppConfig, Path]:

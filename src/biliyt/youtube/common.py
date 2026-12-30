@@ -166,5 +166,15 @@ class Run:
         else:
             self.stats.saved += 1
 
+    def index_text(self, path):
+        from ..db import ArchiveDB
+
+        kind = "youtube_comment" if self.module == "comments" else "community"
+        try:
+            with ArchiveDB(self.engine.state.state_dir / "biliyt.db") as db:
+                db.index_text_file(self.target, path, kind)
+        except Exception as exc:
+            self.warn(f"{path.name} 检索更新失败：{exc}")
+
     def warn(self, message):
         self.engine._emit("item_warning", target=self.target, message=message)

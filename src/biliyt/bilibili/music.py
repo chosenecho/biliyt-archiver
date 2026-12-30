@@ -322,6 +322,9 @@ def sync_music(archiver: BilibiliArchiver, target: ResolvedTarget, client: Bilib
                         _json(registry, {**document, "total": len(updated), "items": list(updated.values())})
                         entries = updated
                         stats.saved += 1
+                        archiver._try_index(target, "music", key, lambda db: db.index_text_file(
+                            target, root / key / f"{key}.json", "audio"
+                        ))
                 if not dry_run:
                     archiver.state.append_namespace_archive(target.id, "music", key)
                     archiver.state.remove_failure(target.id, ref, item_type="music")

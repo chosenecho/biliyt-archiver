@@ -141,10 +141,7 @@ def verify(original: Path, restored: Path) -> int:
                 raise ValueError("\n".join(errors))
             counts = db.stats()["counts"]
             for table, count in {"profiles": 1, "videos": 3, "dynamics": 4, "articles": 1,
-                                 "comments": 28, "favorites": 1, "favorite_items": 1,
-                                 "audio": 1, "audio_assets": 1, "comment_images": 1, "card_images": 1,
-                                 "image_sources": 2, "community_posts": 1, "youtube_comments": 2,
-                                 "youtube_comment_status": 1, "youtube_comment_sections": 1}.items():
+                                 "comments": 28, "favorites": 1, "favorite_items": 1}.items():
                 if counts[table] != count:
                     raise ValueError(f"{table}: expected {count} rows, got {counts[table]}")
             for query, suffix in (("字幕检索样本", ".zh.srt"), ("Multilingual", ".en.vtt"),

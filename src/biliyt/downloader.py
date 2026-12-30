@@ -886,25 +886,7 @@ class SyncEngine:
             summary.failed += mod_stats.failed
             summary.errors.extend(mod_stats.errors)
 
-        extra_modules = ({"comments", "community"} if target.platform == Platform.YOUTUBE
-                         else {"music", "comment_images", "card_images"})
-        if not dry_run and extra_modules.intersection(ext_results):
-            self._index_extras(target)
-
         return summary
-
-    def _index_extras(self, target: ResolvedTarget) -> None:
-        """Index one completed batch, including partial successes and shared references."""
-        from .db import ArchiveDB, index_extras
-
-        errors: list[str] = []
-        try:
-            with ArchiveDB(self.state.state_dir / "biliyt.db") as db:
-                index_extras(db, target, errors=errors)
-        except Exception as exc:
-            errors.append(str(exc))
-        for detail in errors[:10]:
-            self._emit("ext_index_warning", target=target, module="index", error=detail)
 
     @staticmethod
     def _already_saved(target: ResolvedTarget, files: Files) -> bool:
@@ -975,7 +957,6 @@ class SyncEngine:
                 continue
 
             local = None
-            reindex = False
             for idx, rec in enumerate(recs, start=1):
                 self._emit(
                     "retry_start",
@@ -1003,13 +984,11 @@ class SyncEngine:
                     from .youtube import retry_youtube
 
                     outcome, detail = retry_youtube(self, target, rec)
-                    reindex = True
                 else:
                     try:
                         outcome, detail = self.bili_archiver.retry_failed_item(target, rec)
                     except (BilibiliAuthError, BilibiliRiskControlError) as exc:
                         outcome, detail = "failed", f"circuit:{type(exc).__name__}"
-                    reindex |= rec.item_type in {"music", "comment_images", "card_images"}
                 if outcome == "downloaded":
                     summary.downloaded += 1
                 elif outcome == "filtered":
@@ -1033,8 +1012,6 @@ class SyncEngine:
                 if idx < len(recs):
                     self._sleep_between_items(target)
 
-            if reindex:
-                self._index_extras(target)
             summaries.append(summary)
 
         return summaries

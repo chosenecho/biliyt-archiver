@@ -243,6 +243,7 @@ def save_post(run, ydl, doc):
         if images:
             doc["images"] = [images[n] for n in sorted(images)]
         _write_json_atomic(path, doc)
+        run.index_text(path)
         _write_text_atomic(md, markdown(doc))
     run.save(key, doc["observed_at"])
 

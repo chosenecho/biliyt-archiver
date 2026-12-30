@@ -15,6 +15,7 @@ from biliyt.bilibili import music
 from biliyt.bilibili.archiver import BilibiliArchiver, ExtendedModuleStats
 from biliyt.bilibili.client import BilibiliRiskControlError
 from biliyt.config import AppConfig, TargetConfig, resolve_target
+from biliyt.db import ArchiveDB
 from biliyt.platform import Platform
 from biliyt.state import StateStore
 
@@ -73,7 +74,6 @@ def setup(tmp_path, monkeypatch):
     target.archive.comments.targets = ["music"]
     client = Client()
     archiver = BilibiliArchiver(StateStore(target.state_dir), client_factory=lambda _: nullcontext(client))
-    monkeypatch.setattr(archiver, "_try_index", lambda *args: None)
 
     def probe(path, duration):
         assert path.read_bytes() in (b"audio", b"other") and duration == 3
@@ -96,6 +96,8 @@ def test_registry_pagination_incremental_and_backfill(setup):
     assert archiver.sync_all(target, dry_run=True)["music"].discovered == 2
     assert not root.exists() and not client.assets
     assert archiver.sync_all(target, limit_override=1)["music"].saved == 1
+    with ArchiveDB(target.state_dir / "biliyt.db") as db:
+        assert db.search("song", kinds={"audio"})
     dynamic(target)
     result = archiver.sync_all(target)["music"]
     assert result.saved == 2 and not result.failed
