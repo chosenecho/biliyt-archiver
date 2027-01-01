@@ -28,6 +28,7 @@ from .options import (
     build_download_opts,
     build_match_filter,
     build_probe_opts,
+    cookie_buffer,
     evaluate_video_filters,
 )
 from .outputs import SUBS, Files, LocalFiles, ProtectOutputsPP, is_temporary, requested
@@ -508,6 +509,12 @@ class SyncEngine:
                 run_download(options)
 
         def run_download(options: dict[str, Any]) -> None:
+            # Each yt-dlp session (including subtitle fallback) saves its jar on close.
+            if cookiefile := options.get("cookiefile"):
+                try:
+                    options = {**options, "cookiefile": cookie_buffer(cookiefile)}
+                except ValueError as exc:
+                    raise yt_dlp.utils.DownloadError(str(exc)) from None
             with self._ydl_factory(options) as ydl:
                 if target.platform == Platform.BILIBILI and "p" not in parse_qs(urlsplit(url).query):
                     require_pagelist(ydl)

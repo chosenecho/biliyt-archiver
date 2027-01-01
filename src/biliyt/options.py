@@ -237,7 +237,7 @@ def _apply_common_network_and_auth(opts: dict[str, Any], target: ResolvedTarget)
     opts["retries"] = target.rate_limit.retries
 
 
-def _probe_cookies(path: str) -> io.StringIO:
+def cookie_buffer(path: str) -> io.StringIO:
     # yt-dlp writes back on close and may print malformed entries verbatim.
     try:
         cookies = Path(path).read_text(encoding="utf-8-sig")
@@ -286,7 +286,7 @@ def build_probe_opts(
 
     _apply_common_network_and_auth(opts, target)
     if cookiefile := opts.get("cookiefile"):
-        opts["cookiefile"] = _probe_cookies(cookiefile)
+        opts["cookiefile"] = cookie_buffer(cookiefile)
     return opts
 
 

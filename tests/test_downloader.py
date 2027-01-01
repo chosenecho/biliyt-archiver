@@ -65,6 +65,32 @@ class _FakeYDL:
         return 0
 
 
+def test_download_cookie_writeback_is_private_even_on_retry(tmp_path: Path) -> None:
+    path = tmp_path / "cookies.txt"
+    path.write_text("# Netscape HTTP Cookie File\n.example.org\tTRUE\t/\tFALSE\t0\ttest\tvalue\n", encoding="utf-8-sig")
+    original = path.read_bytes(), path.stat().st_mtime_ns
+    cfg = AppConfig.model_validate({
+        "targets": [{"id": "b", "source": "42", "auth": {"cookies_file": path.name}}],
+        "media": {"write_subtitles": True, "write_info_json": True, "write_video": False},
+    })
+    target = resolve_target(cfg, cfg.targets[0], tmp_path)
+    jars = []
+
+    class LocalYDL(yt_dlp.YoutubeDL):
+        def download(self, urls):
+            assert self.cookiejar.get_cookie_header("https://example.org/") == "test=value"
+            jars.append(self.params["cookiefile"])
+            self.cookiejar.clear()
+            if len(jars) == 1:
+                raise yt_dlp.utils.DownloadError("Unable to download video subtitles")
+            return 0
+
+    engine = SyncEngine(StateStore(target.state_dir), ydl_factory=lambda opts: LocalYDL(opts, auto_init=False))
+    engine._download_single(target, "demo?p=1", video_id="BV1")
+    assert len(jars) == 2 and jars[0] is not jars[1]
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == original
+
+
 def test_real_yt_dlp_archive_on_partial_failure(tmp_path: Path) -> None:
     cfg = AppConfig(targets=[{"id": "b", "source": "42"}])
     t = resolve_target(cfg, cfg.targets[0], tmp_path)
